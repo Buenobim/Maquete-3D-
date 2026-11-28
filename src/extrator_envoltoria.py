@@ -1,0 +1,759 @@
+"""
+================================================================================
+ARQUIVO: src/extrator_envoltoria.py
+PARA QUE SERVE:
+    Este arquivo é o "filtro inteligente" do projeto. Um arquivo IFC de um
+    prédio real vem lotado de coisas que NÃO queremos imprimir na maquete
+    (milhares de paredes internas, banheiros, portas internas, cercas/gradis
+    de terreno e móveis).
+
+    O que este módulo faz automaticamente:
+    1) Lê as paredes, aberturas (janelas/portas), lajes e telhados do IFC,
+       ignorando cercas, gradis e portões de terreno.
+    2) Descobre a área real do edifício principal (descartando objetos soltos
+       perdidos no terreno).
+    3) Divide o prédio automaticamente em seus grandes volumes/andares reais
+       (por exemplo: Térreo, 2º Pavimento, Torre de 8 andares, etc.).
+    4) Em cada pavimento, "desenha uma linha por fora do prédio" (contorno
+       externo real em 2D) para separar com precisão o que é FACHADA EXTERNA
+       do que é parede interna — mesmo quando o Revit marcou errado!
+    5) Transforma cada lado da fachada externa em uma ficha limpa contendo
+       comprimento, altura e a posição exata de cada janela/porta vazada.
+    6) Salva uma imagem de conferência mostrando em azul o que foi mantido
+       (casca externa) e em cinza claro tudo o que foi descartado (interior).
+================================================================================
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+
+import ifcopenshell
+import ifcopenshell.geom
+import ifcopenshell.util.element as ifc_elem
+import numpy as np
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
+from shapely.ops import unary_union
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
+
+from src.config import PASTA_SAIDA
+
+
+# Palavras-chave típicas de cercas, gradis e itens auxiliares que ficam fora do edifício
+PALAVRAS_IGNORAR = (
+    "GRADIL",
+    "CERCA",
+    "PORTÃO",
+    "PORTAO",
+    "NÃO APARECE",
+    "NAO APARECE",
+    "MURO DE DIVISA",
+    "CALÇADA",
+    "CALCADA",
+)
+
+
+@dataclass
+class AberturaFachada:
+    """Representa uma janela ou porta vazada localizada em uma chapa de fachada."""
+
+    tipo: str              # 'janela', 'porta' ou 'abertura'
+    u_inicio_m: float      # Distância horizontal a partir do início da chapa (em metros)
+    u_fim_m: float         # Distância horizontal até o fim da abertura (em metros)
+    v_base_m: float        # Altura do peitoril/base a partir da base da chapa (em metros)
+    v_topo_m: float        # Altura do topo da abertura a partir da base da chapa (em metros)
+    nome_ifc: str = ""
+
+    @property
+    def largura_m(self) -> float:
+        return max(0.0, self.u_fim_m - self.u_inicio_m)
+
+    @property
+    def altura_m(self) -> float:
+        return max(0.0, self.v_topo_m - self.v_base_m)
+
+
+# Explicação simples da classe acima:
+# Guarda a posição exata de cada janela ou porta dentro de uma parede externa:
+# onde ela começa na horizontal, onde termina, e a altura da base e do topo.
+
+
+@dataclass
+class SegmentoFachada:
+    """Representa um lado plano da casca externa de um pavimento (virará 1 ou mais chapas)."""
+
+    codigo: str                     # Ex: 'V1-F01' (Volume 1, Fachada 01)
+    indice_volume: int              # Número do volume/pavimento (1 = Térreo, 2 = 2º Pav., etc.)
+    ponto_inicio_xy: tuple[float, float]
+    ponto_fim_xy: tuple[float, float]
+    z_base_m: float
+    z_topo_m: float
+    comprimento_m: float
+    altura_m: float
+    angulo_graus: float
+    normal_externa_xy: tuple[float, float]
+    aberturas: list[AberturaFachada] = field(default_factory=list)
+
+
+# Explicação simples da classe acima:
+# Cada parede reta que fica do lado de fora do prédio vira um 'SegmentoFachada'.
+# Ele sabe seu tamanho, sua direção (para onde aponta o lado de fora) e quais janelas tem.
+
+
+@dataclass
+class VolumePavimento:
+    """Representa um grande bloco/pavimento do prédio com seu contorno externo e fachadas."""
+
+    indice: int
+    nome: str
+    z_base_m: float
+    z_topo_m: float
+    poligono_externo_xy: list[tuple[float, float]]   # Lista de vértices (x, y) em metros
+    area_m2: float
+    perimetro_m: float
+    fachadas: list[SegmentoFachada] = field(default_factory=list)
+
+
+# Explicação simples da classe acima:
+# Um prédio pode ter um térreo grande e um 2º andar menor (ou 8 andares iguais).
+# Cada bloco com contorno próprio vira um 'VolumePavimento' com todas as suas fachadas.
+
+
+@dataclass
+class EnvoltoriaExtraida:
+    """Resultado completo da extração da casca externa pronto para a Fase 4 (engenharia 3D)."""
+
+    arquivo_origem: str
+    origem_xy_m: tuple[float, float]     # Ponto mínimo (x, y) usado para zerar coordenadas
+    z_solo_m: float                      # Cota de base do edifício (zerada na maquete)
+    largura_x_m: float
+    profundidade_y_m: float
+    altura_z_m: float
+    total_paredes_lidas: int
+    paredes_externas_aproveitadas: int
+    paredes_internas_descartadas: int
+    total_aberturas_externas: int
+    volumes: list[VolumePavimento] = field(default_factory=list)
+
+
+# Explicação simples da classe acima:
+# É a "pasta final" que este módulo entrega para o próximo módulo do sistema:
+# contém apenas a casca externa limpa, com medidas zeradas e sem nada do interior.
+
+
+def deve_ignorar_elemento(elemento) -> bool:
+    """Verifica pelo nome/tipo se o elemento é cerca, gradil ou item fora do edifício."""
+    texto = f"{elemento.Name or ''} {getattr(elemento, 'ObjectType', '') or ''}".upper()
+    return any(palavra in texto for palavra in PALAVRAS_IGNORAR)
+
+
+# Explicação simples da função acima:
+# Olha o nome da peça no IFC (por exemplo "GRADIL UPA") e responde Sim/Não
+# se ela deve ser ignorada por ser cerca ou item de terreno.
+
+
+def extrair_caixas_elementos(modelo, elementos: list) -> list[dict]:
+    """
+    Converte uma lista de elementos IFC em caixas 3D (x_min..x_max, y_min..y_max, z_min..z_max)
+    e polígonos 2D vistos de cima, usando múltiplos núcleos do processador para ser bem rápido.
+    """
+    if not elementos:
+        return []
+
+    settings = ifcopenshell.geom.settings()
+    settings.set(settings.USE_WORLD_COORDS, True)
+
+    num_threads = max(1, min(8, os.cpu_count() or 4))
+    iterador = ifcopenshell.geom.iterator(settings, modelo, num_threads, include=elementos)
+
+    resultados = []
+    if iterador.initialize():
+        while True:
+            try:
+                shape = iterador.get()
+                verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+                if len(verts) >= 3:
+                    el = modelo.by_id(shape.id)
+                    vmin = verts.min(axis=0)
+                    vmax = verts.max(axis=0)
+                    # Polígono 2D em planta usando o envoltório convexo rápido da projeção XY
+                    poly_2d = MultiPolygon([]).convex_hull
+                    pts_xy = verts[:, :2]
+                    # Usa caixa orientada mínima para paredes (super fiel mesmo em paredes inclinadas)
+                    if len(pts_xy) >= 3:
+                        from shapely.geometry import MultiPoint
+                        poly_2d = MultiPoint(pts_xy).convex_hull
+                        if not poly_2d.is_valid or poly_2d.area < 1e-4:
+                            poly_2d = box(vmin[0], vmin[1], vmax[0], vmax[1])
+                    else:
+                        poly_2d = box(vmin[0], vmin[1], vmax[0], vmax[1])
+
+                    resultados.append(
+                        {
+                            "id": shape.id,
+                            "elemento": el,
+                            "tipo": el.is_a(),
+                            "nome": el.ObjectType or el.Name or el.is_a(),
+                            "vmin": vmin,
+                            "vmax": vmax,
+                            "poly_2d": poly_2d,
+                        }
+                    )
+            except Exception:
+                pass
+
+            if not iterador.next():
+                break
+
+    return resultados
+
+
+# Explicação simples da função acima:
+# Pega as paredes, janelas e lajes do IFC e mede a posição exata de cada uma
+# em 3D (usando vários núcleos do computador ao mesmo tempo para rodar rapidinho).
+
+
+def identificar_faixas_de_volumes(caixas_paredes: list[dict], z_solo_m: float, z_topo_m: float) -> list[tuple[str, float, float]]:
+    """
+    Descobre automaticamente os grandes pavimentos/volumes verticais do prédio
+    analisando onde existem mudanças bruscas de área em planta (recuos) ou grandes lajes.
+
+    Exemplo: no Madalosso, o térreo vai de ~1,2 m a ~6,6 m (área grande) e o
+    2º pavimento vai de ~6,6 m a ~11,2 m (área menor, recuada).
+    """
+    altura_total = z_topo_m - z_solo_m
+    if altura_total <= 0.5:
+        return [("Volume Único", z_solo_m, z_topo_m)]
+
+    # Fatia o prédio de 0,5 m em 0,5 m e mede a área aproximada ocupada pelas paredes em cada altura
+    passo_z = 0.5
+    cotas = np.arange(z_solo_m + 0.3, z_topo_m - 0.1, passo_z)
+    areas_por_cota = []
+
+    for z in cotas:
+        polys = [c["poly_2d"].buffer(0.3) for c in caixas_paredes if c["vmin"][2] <= z <= c["vmax"][2]]
+        if not polys:
+            areas_por_cota.append((float(z), 0.0, None))
+            continue
+        uniao = unary_union(polys)
+        # Fecha o interior para medir a área de planta real do pavimento (sem muros finos de divisa)
+        if isinstance(uniao, Polygon):
+            casca = remover_muros_soltos_de_divisa(Polygon(uniao.exterior))
+        elif isinstance(uniao, MultiPolygon):
+            casca_bruta = max((Polygon(p.exterior) for p in uniao.geoms), key=lambda g: g.area)
+            casca = remover_muros_soltos_de_divisa(casca_bruta)
+        else:
+            casca = uniao
+        areas_por_cota.append((float(z), float(casca.area), casca))
+
+    # Filtra cotas vazias ou insignificantes (ex: pontas de chaminé ou antenas < 3% da área máxima)
+    area_max = max((a[1] for a in areas_por_cota), default=0.0)
+    if area_max <= 1.0:
+        return [("Volume Único", z_solo_m, z_topo_m)]
+
+    cotas_validas = [a for a in areas_por_cota if a[1] >= area_max * 0.06]
+    if not cotas_validas:
+        return [("Volume Único", z_solo_m, z_topo_m)]
+
+    # Agrupa cotas vizinhas cuja área de planta é parecida (diferença < 22%)
+    # Quando a área muda muito (ex: termina o térreo grande e começa o 2º andar menor), cria um novo volume!
+    grupos: list[list[tuple]] = [[cotas_validas[0]]]
+    for item in cotas_validas[1:]:
+        area_ref = np.median([x[1] for x in grupos[-1]])
+        dif_rel = abs(item[1] - area_ref) / max(area_ref, 1.0)
+        if dif_rel > 0.22:
+            grupos.append([item])
+        else:
+            grupos[-1].append(item)
+
+    # Junta grupos muito finos (< 1,2 m de altura, como platibandas finas ou transição de laje) ao vizinho
+    grupos_filtrados = []
+    for g in grupos:
+        alt_g = (g[-1][0] - g[0][0]) + passo_z
+        if alt_g < 1.2 and grupos_filtrados:
+            grupos_filtrados[-1].extend(g)
+        else:
+            grupos_filtrados.append(g)
+
+    # Converte grupos em intervalos contínuos (z_inicio, z_fim) sem buracos entre um volume e outro
+    faixas: list[tuple[str, float, float]] = []
+    for idx, g in enumerate(grupos_filtrados):
+        z_ini = z_solo_m if idx == 0 else faixas[-1][2]
+        z_fim = (g[-1][0] + passo_z / 2.0)
+        if idx == len(grupos_filtrados) - 1:
+            z_fim = min(z_topo_m, g[-1][0] + 1.0)
+        nome = "Térreo" if idx == 0 else f"Pavimento Superior {idx}"
+        if z_fim - z_ini >= 1.0:
+            faixas.append((nome, round(z_ini, 3), round(z_fim, 3)))
+
+    return faixas if faixas else [("Volume Único", round(z_solo_m, 3), round(z_topo_m, 3))]
+
+
+# Explicação simples da função acima:
+# Olha o prédio de baixo para cima de meio em meio metro. Onde a planta do prédio
+# diminui (por exemplo, o térreo grande acaba e começa o 2º andar menor), ele
+# detecta automaticamente que ali nasce um novo bloco/pavimento.
+
+
+def remover_muros_soltos_de_divisa(poligono: Polygon, espessura_minima_corpo_m: float = 3.2) -> Polygon:
+    """
+    Elimina muros finos de divisa, cercas de alvenaria ou apêndices soltos que
+    encostam no prédio mas não fazem parte do corpo fechado da edificação.
+    Usa abertura morfológica (encolhe e expande de volta): tudo que for mais fino
+    que 'espessura_minima_corpo_m' some automaticamente sem deformar o prédio!
+    """
+    raio = espessura_minima_corpo_m / 2.0
+    encolhido = poligono.buffer(-raio, join_style=2)
+    if encolhido.is_empty:
+        return poligono
+    if isinstance(encolhido, MultiPolygon):
+        # Mantém o corpo principal e blocos anexos relevantes (>= 15% da área do maior)
+        maior = max(g.area for g in encolhido.geoms)
+        encolhido = unary_union([g for g in encolhido.geoms if g.area >= maior * 0.15])
+    aberto = encolhido.buffer(raio, join_style=2)
+    if isinstance(aberto, MultiPolygon):
+        aberto = max(aberto.geoms, key=lambda g: g.area)
+    return Polygon(aberto.exterior)
+
+
+# Explicação simples da função acima:
+# Muros de terreno encostados no prédio são fininhos (15 a 30 cm), enquanto o
+# prédio de verdade tem metros de largura. Esta função "encolhe e estica de volta"
+# o desenho: os muros fininhos desaparecem e o prédio fica limpo e intacto!
+
+
+def simplificar_poligono_ortogonal(poligono: Polygon, tolerancia_simplificacao_m: float = 0.25) -> Polygon:
+    """
+    Limpa micro-degraus e dentes minúsculos do contorno externo do prédio preservando
+    quinas arquitetônicas reais, para gerar chapas de fachada retas e fáceis de montar.
+    """
+    # 1. Remove muros de divisa soltos (apêndices finos sem ambiente interno)
+    sem_muros = remover_muros_soltos_de_divisa(poligono, espessura_minima_corpo_m=3.2)
+
+    # 2. Fecha pequenas frestas externas (ex: portas abertas ou recuos de pilar de 20 cm)
+    suave = sem_muros.buffer(0.35, join_style=2).buffer(-0.35, join_style=2)
+    if isinstance(suave, MultiPolygon):
+        suave = max(suave.geoms, key=lambda p: p.area)
+
+    limpo = Polygon(suave.exterior).simplify(tolerancia_simplificacao_m, preserve_topology=True)
+    if isinstance(limpo, MultiPolygon):
+        limpo = max(limpo.geoms, key=lambda p: p.area)
+
+    # Garante orientação anti-horária (CCW) para que o vetor "à direita" aponte sempre para FORA do prédio
+    if not limpo.exterior.is_ccw:
+        limpo = Polygon(list(limpo.exterior.coords)[::-1])
+
+    # Remove segmentos colineares muito curtos (< 0,60 m) fundindo vértices quase iguais
+    coords = list(limpo.exterior.coords)[:-1]
+    filtradas = []
+    for pt in coords:
+        if not filtradas:
+            filtradas.append(pt)
+        else:
+            dist = math.hypot(pt[0] - filtradas[-1][0], pt[1] - filtradas[-1][1])
+            if dist >= 0.60:
+                filtradas.append(pt)
+    if len(filtradas) >= 3:
+        if math.hypot(filtradas[0][0] - filtradas[-1][0], filtradas[0][1] - filtradas[-1][1]) < 0.60:
+            filtradas.pop()
+    if len(filtradas) >= 3:
+        candidato = Polygon(filtradas)
+        if candidato.is_valid and candidato.area > 1.0:
+            limpo = candidato
+
+    return limpo
+
+
+# Explicação simples da função acima:
+# Alisa o contorno de fora do prédio tirando "dentes" minúsculos de poucos
+# centímetros (que na maquete virariam defeito), deixando paredes bem retas e limpas.
+
+
+def extrair_aberturas_no_segmento(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    z_base: float,
+    z_topo: float,
+    caixas_aberturas: list[dict],
+    tolerancia_distancia_m: float = 0.65,
+) -> list[AberturaFachada]:
+    """
+    Projeta todas as janelas e portas reais do IFC que encostam neste segmento de
+    fachada (dentro de 65 cm da linha externa e na faixa de altura do volume),
+    removendo sobreposições duplicadas.
+    """
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    comp = math.hypot(dx, dy)
+    if comp < 0.2:
+        return []
+
+    ux, uy = dx / comp, dy / comp
+    linha = LineString([p0, p1])
+
+    aberturas: list[AberturaFachada] = []
+    for ab in caixas_aberturas:
+        # Verifica se a abertura está na faixa vertical deste volume
+        z0 = max(float(ab["vmin"][2]), z_base)
+        z1 = min(float(ab["vmax"][2]), z_topo)
+        if (z1 - z0) < 0.35:
+            continue
+
+        # Verifica distância horizontal até a fachada
+        dist = linha.distance(ab["poly_2d"])
+        if dist > tolerancia_distancia_m:
+            continue
+
+        # Projeta os 4 cantos da caixa XY sobre o eixo U da fachada
+        xs = [ab["vmin"][0], ab["vmax"][0]]
+        ys = [ab["vmin"][1], ab["vmax"][1]]
+        proj_u = [((x - p0[0]) * ux + (y - p0[1]) * uy) for x in xs for y in ys]
+        u0 = max(0.05, min(proj_u))
+        u1 = min(comp - 0.05, max(proj_u))
+        if (u1 - u0) < 0.30:
+            continue
+
+        tipo_ifc = ab["tipo"]
+        if tipo_ifc == "IfcWindow":
+            tipo = "janela"
+        elif tipo_ifc == "IfcDoor":
+            tipo = "porta"
+        else:
+            tipo = "abertura"
+
+        aberturas.append(
+            AberturaFachada(
+                tipo=tipo,
+                u_inicio_m=round(u0, 3),
+                u_fim_m=round(u1, 3),
+                v_base_m=round(z0 - z_base, 3),
+                v_topo_m=round(z1 - z_base, 3),
+                nome_ifc=ab["nome"],
+            )
+        )
+
+    # Remove janelas/portas quase idênticas ou sobrepostas (mantém a maior)
+    aberturas.sort(key=lambda a: (a.u_inicio_m, -(a.largura_m * a.altura_m)))
+    limpas: list[AberturaFachada] = []
+    for cand in aberturas:
+        duplicada = False
+        for ex in limpas:
+            inter_u = min(cand.u_fim_m, ex.u_fim_m) - max(cand.u_inicio_m, ex.u_inicio_m)
+            inter_v = min(cand.v_topo_m, ex.v_topo_m) - max(cand.v_base_m, ex.v_base_m)
+            if inter_u > 0.15 and inter_v > 0.15:
+                duplicada = True
+                break
+        if not duplicada:
+            limpas.append(cand)
+
+    return limpas
+
+
+# Explicação simples da função acima:
+# Pega cada janela e porta do IFC que fica encostada naquela parede externa e
+# calcula exatamente em qual posição (esquerda-direita e altura) ela deve ser vazada.
+
+
+def salvar_preview_envoltoria(
+    envoltoria: EnvoltoriaExtraida,
+    caixas_paredes: list[dict],
+    paredes_externas_ids: set[int],
+    caminho_png: Path,
+) -> None:
+    """
+    Gera uma imagem comparativa Antes vs. Depois em planta baixa:
+    - Esquerda: todas as paredes do IFC (cinza = descartadas do interior, azul = mantidas).
+    - Direita: casca externa limpa dividida em volumes e chapas numeradas (prontas p/ impressão).
+    """
+    ox, oy = envoltoria.origem_xy_m
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7), dpi=150)
+
+    # Painel 1: Antes (tudo que veio no IFC)
+    ax1.set_facecolor("#f8fafc")
+    for c in caixas_paredes:
+        p = c["poly_2d"]
+        if isinstance(p, Polygon):
+            xs, ys = p.exterior.xy
+            xs = [x - ox for x in xs]
+            ys = [y - oy for y in ys]
+            if c["id"] in paredes_externas_ids:
+                ax1.fill(xs, ys, facecolor="#2563eb", edgecolor="#1d4ed8", alpha=0.85, linewidth=0.8)
+            else:
+                ax1.fill(xs, ys, facecolor="#cbd5e1", edgecolor="#94a3b8", alpha=0.45, linewidth=0.4)
+
+    ax1.set_title(
+        f"ANTES — Filtro da Casca Externa\n"
+        f"Azul: {envoltoria.paredes_externas_aproveitadas} paredes externas | "
+        f"Cinza: {envoltoria.paredes_internas_descartadas} internas descartadas",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    ax1.set_xlabel("X (m)")
+    ax1.set_ylabel("Y (m)")
+    ax1.set_aspect("equal", adjustable="datalim")
+    ax1.grid(True, linestyle=":", alpha=0.5)
+
+    # Painel 2: Depois (volumes limpos e chapas numeradas)
+    ax2.set_facecolor("#f8fafc")
+    cores_vol = ["#1d4ed8", "#dc2626", "#059669", "#7c3aed"]
+    for vol in envoltoria.volumes:
+        cor = cores_vol[(vol.indice - 1) % len(cores_vol)]
+        pts = vol.poligono_externo_xy
+        xs = [p[0] for p in pts] + [pts[0][0]]
+        ys = [p[1] for p in pts] + [pts[0][1]]
+        ax2.fill(xs, ys, facecolor=cor, alpha=0.10)
+        ax2.plot(xs, ys, color=cor, linewidth=2.2, label=f"Vol {vol.indice}: {vol.nome} ({vol.z_base_m:.1f}–{vol.z_topo_m:.1f} m)")
+
+        for f in vol.fachadas:
+            mx = (f.ponto_inicio_xy[0] + f.ponto_fim_xy[0]) / 2.0 + f.normal_externa_xy[0] * 1.4
+            my = (f.ponto_inicio_xy[1] + f.ponto_fim_xy[1]) / 2.0 + f.normal_externa_xy[1] * 1.4
+            if f.comprimento_m >= 3.0:
+                rotulo = f"{f.codigo}\n({len(f.aberturas)} ab.)" if f.aberturas else f.codigo
+                ax2.text(mx, my, rotulo, fontsize=7, ha="center", va="center", color=cor, fontweight="bold")
+
+            # Marca as janelas externas em laranja sobre a linha da fachada
+            dx = f.ponto_fim_xy[0] - f.ponto_inicio_xy[0]
+            dy = f.ponto_fim_xy[1] - f.ponto_inicio_xy[1]
+            ux, uy = dx / f.comprimento_m, dy / f.comprimento_m
+            for ab in f.aberturas:
+                x0 = f.ponto_inicio_xy[0] + ux * ab.u_inicio_m
+                y0 = f.ponto_inicio_xy[1] + uy * ab.u_inicio_m
+                x1 = f.ponto_inicio_xy[0] + ux * ab.u_fim_m
+                y1 = f.ponto_inicio_xy[1] + uy * ab.u_fim_m
+                ax2.plot([x0, x1], [y0, y1], color="#f59e0b", linewidth=3.5, solid_capstyle="butt")
+
+    ax2.set_title(
+        f"DEPOIS — Casca Externa Limpa (Sistema Híbrido)\n"
+        f"{len(envoltoria.volumes)} volumes | "
+        f"{sum(len(v.fachadas) for v in envoltoria.volumes)} chapas | "
+        f"{envoltoria.total_aberturas_externas} janelas/portas externas (laranja)",
+        fontsize=10.5,
+        fontweight="bold",
+    )
+    ax2.set_xlabel("X (m)")
+    ax2.set_ylabel("Y (m)")
+    ax2.set_aspect("equal", adjustable="datalim")
+    ax2.legend(loc="best", fontsize=8)
+    ax2.grid(True, linestyle=":", alpha=0.5)
+
+    plt.tight_layout()
+    plt.savefig(caminho_png)
+    plt.close(fig)
+
+
+# Explicação simples da função acima:
+# Cria uma figura lado a lado para você ver com os próprios olhos toda a limpeza
+# que o sistema fez: à esquerda o prédio cheio de paredes internas em cinza, e à
+# direita só a casca externa limpa, numerada e com as janelas em laranja.
+
+
+def extrair_envoltoria_ifc(caminho_ifc: Path, pasta_saida: Path | None = None) -> tuple[EnvoltoriaExtraida, Path]:
+    """
+    Pipeline principal da Fase 3: lê o IFC, remove cercas e objetos soltos, isola
+    a casca externa por pavimento, identifica todas as janelas/portas externas e
+    salva um resumo em JSON + imagem PNG comparativa.
+    """
+    caminho_ifc = Path(caminho_ifc)
+    if pasta_saida is None:
+        pasta_saida = PASTA_SAIDA / caminho_ifc.stem
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+
+    modelo = ifcopenshell.open(str(caminho_ifc))
+
+    # 1. Coleta paredes, janelas e portas filtrando cercas/gradis de terreno
+    paredes_ifc = [w for w in modelo.by_type("IfcWall") if not deve_ignorar_elemento(w)]
+    janelas_ifc = [w for w in modelo.by_type("IfcWindow") if not deve_ignorar_elemento(w)]
+    portas_ifc = [d for d in modelo.by_type("IfcDoor") if not deve_ignorar_elemento(d)]
+
+    caixas_paredes_brutas = extrair_caixas_elementos(modelo, paredes_ifc)
+    caixas_aberturas = extrair_caixas_elementos(modelo, janelas_ifc + portas_ifc)
+
+    if not caixas_paredes_brutas:
+        raise RuntimeError("Nenhuma parede válida foi encontrada neste arquivo IFC.")
+
+    # 2. Isola o corpo principal do edifício (descarta pequenas guaritas/muros isolados longe do prédio)
+    uniao_geral = unary_union([c["poly_2d"].buffer(1.2) for c in caixas_paredes_brutas])
+    if isinstance(uniao_geral, MultiPolygon):
+        # Mantém o maior aglomerado (o prédio principal) e blocos com pelo menos 15% da área dele
+        maior_area = max(g.area for g in uniao_geral.geoms)
+        bloco_principal = unary_union([g for g in uniao_geral.geoms if g.area >= maior_area * 0.15])
+    else:
+        bloco_principal = uniao_geral
+
+    caixas_paredes = [c for c in caixas_paredes_brutas if bloco_principal.intersects(c["poly_2d"])]
+    caixas_aberturas = [a for a in caixas_aberturas if bloco_principal.buffer(1.0).intersects(a["poly_2d"])]
+
+    # Mede o envelope real do prédio principal (sem cercas e sem muros perdidos)
+    z_bases = np.array([c["vmin"][2] for c in caixas_paredes])
+    z_topos = np.array([c["vmax"][2] for c in caixas_paredes])
+    # Usa percentil 2% como solo para não puxar o prédio inteiro para baixo por causa de um poço de elevador
+    z_solo = float(np.percentile(z_bases, 2))
+    z_topo = float(np.percentile(z_topos, 99.5))
+
+    min_x = float(min(c["vmin"][0] for c in caixas_paredes))
+    min_y = float(min(c["vmin"][1] for c in caixas_paredes))
+    max_x = float(max(c["vmax"][0] for c in caixas_paredes))
+    max_y = float(max(c["vmax"][1] for c in caixas_paredes))
+
+    # 3. Identifica os grandes volumes verticais do prédio (ex: Térreo grande + 2º Andar menor)
+    faixas = identificar_faixas_de_volumes(caixas_paredes, z_solo, z_topo)
+
+    volumes: list[VolumePavimento] = []
+    paredes_externas_ids: set[int] = set()
+    total_aberturas_externas = 0
+
+    for idx_vol, (nome_vol, z_ini, z_fim) in enumerate(faixas, start=1):
+        # Paredes que realmente cruzam a metade central deste volume
+        z_meio_ini = z_ini + 0.4
+        z_meio_fim = z_fim - 0.4
+        paredes_vol = [
+            c for c in caixas_paredes
+            if c["vmax"][2] >= z_meio_ini and c["vmin"][2] <= z_meio_fim
+        ]
+        if not paredes_vol:
+            continue
+
+        # Constrói o contorno externo contínuo deste pavimento fechando vãos de portas/janelas
+        uniao_vol = unary_union([c["poly_2d"].buffer(0.85, join_style=2) for c in paredes_vol])
+        if isinstance(uniao_vol, MultiPolygon):
+            uniao_vol = max(uniao_vol.geoms, key=lambda g: g.area)
+        contorno_bruto = Polygon(uniao_vol.exterior).buffer(-0.85, join_style=2)
+        if isinstance(contorno_bruto, MultiPolygon):
+            contorno_bruto = max(contorno_bruto.geoms, key=lambda g: g.area)
+
+        contorno_limpo = simplificar_poligono_ortogonal(contorno_bruto, tolerancia_simplificacao_m=0.35)
+        borda_externa = contorno_limpo.exterior
+
+        # Marca quais paredes reais do IFC pertencem à casca externa (distância <= 0,65 m da borda)
+        for c in paredes_vol:
+            if borda_externa.distance(c["poly_2d"]) <= 0.65:
+                paredes_externas_ids.add(c["id"])
+
+        # Converte cada aresta do polígono limpo em um SegmentoFachada (com coordenadas zeradas em min_x, min_y)
+        coords = list(contorno_limpo.exterior.coords)
+        fachadas: list[SegmentoFachada] = []
+
+        for i in range(len(coords) - 1):
+            p0_abs = (float(coords[i][0]), float(coords[i][1]))
+            p1_abs = (float(coords[i + 1][0]), float(coords[i + 1][1]))
+            comp = math.hypot(p1_abs[0] - p0_abs[0], p1_abs[1] - p0_abs[1])
+            if comp < 0.30:
+                continue
+
+            dx = (p1_abs[0] - p0_abs[0]) / comp
+            dy = (p1_abs[1] - p0_abs[1]) / comp
+            # Em polígono anti-horário (CCW), a normal externa (para fora) é (dy, -dx)
+            normal_ext = (round(dy, 4), round(-dx, 4))
+            angulo = round(math.degrees(math.atan2(dy, dx)), 2)
+
+            aberturas = extrair_aberturas_no_segmento(
+                p0_abs, p1_abs, z_ini, z_fim, caixas_aberturas
+            )
+            total_aberturas_externas += len(aberturas)
+
+            p0_rel = (round(p0_abs[0] - min_x, 3), round(p0_abs[1] - min_y, 3))
+            p1_rel = (round(p1_abs[0] - min_x, 3), round(p1_abs[1] - min_y, 3))
+
+            fachadas.append(
+                SegmentoFachada(
+                    codigo=f"V{idx_vol}-F{len(fachadas) + 1:02d}",
+                    indice_volume=idx_vol,
+                    ponto_inicio_xy=p0_rel,
+                    ponto_fim_xy=p1_rel,
+                    z_base_m=round(z_ini - z_solo, 3),
+                    z_topo_m=round(z_fim - z_solo, 3),
+                    comprimento_m=round(comp, 3),
+                    altura_m=round(z_fim - z_ini, 3),
+                    angulo_graus=angulo,
+                    normal_externa_xy=normal_ext,
+                    aberturas=aberturas,
+                )
+            )
+
+        coords_rel = [(round(float(x) - min_x, 3), round(float(y) - min_y, 3)) for x, y in coords[:-1]]
+        volumes.append(
+            VolumePavimento(
+                indice=idx_vol,
+                nome=nome_vol,
+                z_base_m=round(z_ini - z_solo, 3),
+                z_topo_m=round(z_fim - z_solo, 3),
+                poligono_externo_xy=coords_rel,
+                area_m2=round(float(contorno_limpo.area), 2),
+                perimetro_m=round(float(contorno_limpo.length), 2),
+                fachadas=fachadas,
+            )
+        )
+
+    # Recalcula a caixa envolvente final a partir dos volumes limpos (sem muros de divisa!)
+    if volumes:
+        todos_pts_rel = [pt for v in volumes for pt in v.poligono_externo_xy]
+        dx_shift = min(p[0] for p in todos_pts_rel)
+        dy_shift = min(p[1] for p in todos_pts_rel)
+        min_x_final = min_x + dx_shift
+        min_y_final = min_y + dy_shift
+        for v in volumes:
+            v.poligono_externo_xy = [(round(x - dx_shift, 3), round(y - dy_shift, 3)) for x, y in v.poligono_externo_xy]
+            for f in v.fachadas:
+                f.ponto_inicio_xy = (round(f.ponto_inicio_xy[0] - dx_shift, 3), round(f.ponto_inicio_xy[1] - dy_shift, 3))
+                f.ponto_fim_xy = (round(f.ponto_fim_xy[0] - dx_shift, 3), round(f.ponto_fim_xy[1] - dy_shift, 3))
+        todos_pts_zerados = [pt for v in volumes for pt in v.poligono_externo_xy]
+        larg_final = max(p[0] for p in todos_pts_zerados)
+        prof_final = max(p[1] for p in todos_pts_zerados)
+        alt_final = max(v.z_topo_m for v in volumes)
+    else:
+        min_x_final, min_y_final = min_x, min_y
+        larg_final, prof_final, alt_final = max_x - min_x, max_y - min_y, z_topo - z_solo
+
+    envoltoria = EnvoltoriaExtraida(
+        arquivo_origem=caminho_ifc.name,
+        origem_xy_m=(round(min_x_final, 3), round(min_y_final, 3)),
+        z_solo_m=round(z_solo, 3),
+        largura_x_m=round(larg_final, 3),
+        profundidade_y_m=round(prof_final, 3),
+        altura_z_m=round(alt_final, 3),
+        total_paredes_lidas=len(caixas_paredes_brutas),
+        paredes_externas_aproveitadas=len(paredes_externas_ids),
+        paredes_internas_descartadas=len(caixas_paredes_brutas) - len(paredes_externas_ids),
+        total_aberturas_externas=total_aberturas_externas,
+        volumes=volumes,
+    )
+
+    # Salva JSON da envoltória e imagem comparativa Antes vs. Depois
+    caminho_json = pasta_saida / "envoltoria_extraida.json"
+    caminho_json.write_text(json.dumps(asdict(envoltoria), indent=2, ensure_ascii=False), encoding="utf-8")
+
+    caminho_preview = pasta_saida / "preview_envoltoria.png"
+    salvar_preview_envoltoria(envoltoria, caixas_paredes, paredes_externas_ids, caminho_preview)
+
+    return envoltoria, caminho_preview
+
+
+# Explicação simples da função acima:
+# É a função principal que você chama passando o arquivo IFC. Ela limpa tudo,
+# separa só a casca externa de cada pavimento, encontra as janelas externas e
+# salva tanto os dados em JSON quanto a imagem de Antes vs. Depois.
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        print("Uso: python -m src.extrator_envoltoria <caminho_do_arquivo.ifc> [pasta_saida]")
+        sys.exit(1)
+
+    ifc_p = Path(sys.argv[1])
+    out_p = Path(sys.argv[2]) if len(sys.argv) >= 3 else None
+    env, prev = extrair_envoltoria_ifc(ifc_p, out_p)
+    print(f"=== ENVOLTÓRIA EXTRAÍDA COM SUCESSO ===")
+    print(f"Dimensões do prédio principal: {env.largura_x_m} x {env.profundidade_y_m} x {env.altura_z_m} m")
+    print(f"Paredes externas mantidas: {env.paredes_externas_aproveitadas} | Internas descartadas: {env.paredes_internas_descartadas}")
+    print(f"Aberturas externas (janelas/portas): {env.total_aberturas_externas}")
+    for v in env.volumes:
+        print(f"  Vol {v.indice} ({v.nome}): z={v.z_base_m}..{v.z_topo_m}m | área={v.area_m2}m² | {len(v.fachadas)} chapas")
+    print(f"Preview salvo em: {prev}")

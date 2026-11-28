@@ -1,0 +1,134 @@
+"""
+================================================================================
+ARQUIVO: src/pipeline.py
+PARA QUE SERVE:
+    Este é o "botão único" que liga todas as etapas do nosso motor em sequência:
+      1) Extrai a casca externa limpa do arquivo .ifc (descartando interior/cercas);
+      2) Aplica a escala escolhida (ou a altura final em cm, como '80 cm');
+      3) Gera todas as peças do Sistema Híbrido (chapas deitadas c/ rebaixo de
+         acetato, anéis internos c/ suporte de LED, base técnica, coberturas e
+         torre de LED), já divididas com encaixes rabo-de-andorinha <= 240 mm;
+      4) Empacota tudo em arquivos .3mf por mesa da Bambu Lab A1 + .stl avulsos;
+      5) Gera as pré-visualizações PNG (mesas da A1 + vista 3D montada) e o
+         GUIA_DE_MONTAGEM.md com a tabela exata de corte do acetato fosco!
+
+    Exemplo de uso no terminal:
+      python -m src.pipeline entrada/madalosso/modelo.ifc --escala 150 --ams
+      python -m src.pipeline entrada/predio8andares/predio.ifc --altura-cm 80
+================================================================================
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+from src.config import PASTA_SAIDA, obter_configuracao_padrao
+from src.engenharia_maquete import gerar_pecas_maquete
+from src.extrator_envoltoria import extrair_envoltoria_ifc
+from src.gerador_guia import gerar_guia_montagem
+from src.montador_bambu import exportar_projeto_bambu
+from src.visualizador import gerar_preview_3d_montada, gerar_preview_mesas_a1
+
+
+def executar_pipeline_completo(
+    caminho_ifc: Path,
+    pasta_saida: Path | None = None,
+    escala_denominador: float | None = None,
+    altura_desejada_cm: float | None = None,
+    usar_ams_esquadrias: bool = True,
+    folga_encaixe_mm: float | None = None,
+) -> dict:
+    """Executa o fluxo completo IFC -> Maquete pronta para Bambu Lab A1."""
+    caminho_ifc = Path(caminho_ifc)
+    if pasta_saida is None:
+        pasta_saida = PASTA_SAIDA / caminho_ifc.stem
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+
+    cfg_a1, cfg_maq = obter_configuracao_padrao()
+    if folga_encaixe_mm is not None:
+        cfg_maq.folga_encaixe_mm = folga_encaixe_mm
+
+    # Etapa 1 (Fase 3): Extrai a casca externa limpa do IFC
+    envoltoria, preview_env = extrair_envoltoria_ifc(caminho_ifc, pasta_saida)
+
+    # Etapa 2 (Fases 4 e 5): Gera todas as peças híbridas divididas p/ Bambu A1
+    projeto = gerar_pecas_maquete(
+        envoltoria=envoltoria,
+        escala_denominador=escala_denominador,
+        altura_desejada_cm=altura_desejada_cm,
+        usar_ams_esquadrias=usar_ams_esquadrias,
+        cfg_a1=cfg_a1,
+        cfg_maq=cfg_maq,
+    )
+
+    # Etapa 3 (Fase 6): Valida malhas, organiza mesas da A1 e exporta .3mf + .stl
+    resumo_exp = exportar_projeto_bambu(projeto, pasta_saida, cfg_a1)
+
+    # Etapa 4 (Fase 6): Gera imagens de pré-visualização e Guia de Montagem
+    preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
+    preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
+    guia_md = gerar_guia_montagem(projeto, resumo_exp, pasta_saida / "GUIA_DE_MONTAGEM.md", cfg_maq)
+
+    resumo_final = {
+        "projeto": projeto.nome_projeto,
+        "escala": f"1:{projeto.escala_denominador:g}",
+        "dimensoes_maquete_cm": list(projeto.dimensoes_maquete_cm),
+        "usar_ams_esquadrias": projeto.usar_ams_esquadrias,
+        "total_pecas": resumo_exp["total_pecas"],
+        "total_mesas_a1": resumo_exp["total_mesas"],
+        "peso_estimado_pla_g": resumo_exp["peso_estimado_pla_g"],
+        "cortes_acetato": len(projeto.cortes_acetato),
+        "pecas_invalidas": resumo_exp["pecas_invalidas"],
+        "pecas_fora_limite": resumo_exp["pecas_fora_limite"],
+        "arquivos": {
+            "preview_envoltoria": str(preview_env),
+            "preview_3d_montada": str(preview_3d),
+            "preview_mesas_a1": str(preview_mesas),
+            "guia_montagem": str(guia_md),
+            "pasta_3mf": resumo_exp["pasta_3mf"],
+            "pasta_stl": resumo_exp["pasta_stl"],
+        },
+    }
+
+    (pasta_saida / "resumo_maquete.json").write_text(
+        json.dumps(resumo_final, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    return resumo_final
+
+
+# Explicação simples da função acima:
+# Junta todas as peças do nosso sistema em um único comando: você passa o arquivo
+# IFC e a escala (ou altura desejada) e ela devolve tudo pronto para imprimir!
+
+
+def main() -> None:
+    """Lê os argumentos da linha de comando e dispara o pipeline completo."""
+    parser = argparse.ArgumentParser(description="Converte IFC em maquete híbrida pronta para Bambu Lab A1.")
+    parser.add_argument("ifc", type=Path, help="Caminho do arquivo .ifc de entrada")
+    parser.add_argument("--saida", type=Path, default=None, help="Pasta de saída (opcional)")
+    parser.add_argument("--escala", type=float, default=None, help="Denominador da escala (ex: 150 para 1:150)")
+    parser.add_argument("--altura-cm", type=float, default=None, help="Altura final desejada em cm (ex: 80)")
+    parser.add_argument("--sem-ams", action="store_true", help="Gera tudo em 1 cor só (sem sub-peças AMS)")
+    parser.add_argument("--folga", type=float, default=None, help="Folga de encaixe em mm (padrão: 0.20)")
+    args = parser.parse_args()
+
+    resumo = executar_pipeline_completo(
+        caminho_ifc=args.ifc,
+        pasta_saida=args.saida,
+        escala_denominador=args.escala,
+        altura_desejada_cm=args.altura_cm,
+        usar_ams_esquadrias=not args.sem_ams,
+        folga_encaixe_mm=args.folga,
+    )
+    print(json.dumps(resumo, indent=2, ensure_ascii=False))
+
+
+# Explicação simples da função acima:
+# Permite rodar este arquivo diretamente pelo terminal escolhendo o arquivo IFC,
+# a escala, a altura em centímetros e se quer usar a AMS ou 1 cor só.
+
+
+if __name__ == "__main__":
+    main()

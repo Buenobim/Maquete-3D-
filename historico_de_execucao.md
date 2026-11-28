@@ -53,3 +53,34 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
   1. Se quer gerar a maquete de teste só do **edifício principal** ou incluir também a cerca/terreno;
   2. Qual **escala ou tamanho final** deseja para o teste do projeto Madalosso (ex: `1:100`, `1:150` ou `1:200`).
 * Iniciar a **Fase 3 (`src/extrator_envoltoria.py`)**: isolar a casca externa real do edifício (incluindo paredes cortina e janelas que tocam o exterior) e descartar os 2.174+ elementos internos.
+
+---
+
+## 28/11/2026 — Conclusão das Fases 3, 4, 5 e 6 (Motor Completo + Projeto-Piloto Madalosso 1:150)
+
+### O que foi feito
+1. **Fase 3 — Extrator de Envoltória Externa (`src/extrator_envoltoria.py`):**
+   * Filtra cercas, gradis (`GRADIL UPA`), portões de terreno e remove automaticamente **muros finos de divisa** encostados no prédio usando abertura morfológica (`remover_muros_soltos_de_divisa`).
+   * Detecta automaticamente grandes pavimentos/volumes por mudança de planta (`Vol 1: Térreo 0,0–7,5 m` e `Vol 2: Pavimento Superior 7,5–10,8 m`).
+   * No IFC piloto Madalosso, descartou **1.877 paredes internas**, manteve apenas a casca externa limpa (`85,1 × 31,4 × 10,8 m`), e localizou **58 janelas/portas externas** pela posição geométrica real (contornando a marcação incorreta do Revit).
+2. **Fase 4 — Engenharia Híbrida (`src/engenharia_maquete.py`):**
+   * Gera todas as 5 famílias de peças do Sistema Híbrido a partir de qualquer escala (`--escala`) ou altura final desejada (`--altura-cm`, ex: 80 cm):
+     * **Chapas de fachada deitadas na mesa** (`2,8 mm`, janelas vazadas, rebaixo traseiro de `0,8 mm` p/ acetato fosco, moldura/esquadria externa opcional para o Slot 2 da AMS, pinos de alinhamento e código gravado em baixo-relevo no verso).
+     * **Anéis estruturais internos ("costelas")** vazados com suporte central de LED (`polylabel`) + travessas.
+     * **Torre central de LED** empilhável para enrolar fita LED em espiral.
+     * **Base técnica oca** com canaleta de encaixe para as fachadas e canal traseiro escondido para o fio do LED.
+     * **Coberturas**: laje intermediária vazada no encaixe do pavimento superior + **tampa superior removível** com batente interno de `3 mm` para manutenção do LED.
+3. **Fase 5 — Divisor Inteligente com Encaixes (`src/divisor_pecas.py`):**
+   * Divide automaticamente peças > `228 mm` nos eixos X e Y **desviando das janelas** tanto na horizontal quanto na vertical.
+   * Insere encaixes tipo **rabo-de-andorinha (dovetail)** com folga calibrada (`0,20 mm`) apenas onde há material real, mantendo 100% das malhas fechadas (*watertight*).
+   * Inclui gerador vetorial de texto 3D em baixo-relevo para identificação no verso de cada chapa.
+4. **Fase 6 — Exportador Bambu Lab A1, Pré-visualizações e Guia (`src/montador_bambu.py`, `src/visualizador.py`, `src/gerador_guia.py`, `src/pipeline.py`):**
+   * Valida automaticamente todas as malhas (`is_watertight == True` e `<= 240 × 240 mm`).
+   * Organiza as peças em mesas de `256 × 256 mm` separando mesas AMS (2 cores) de mesas 1 cor, exporta `.3mf` por mesa + `.stl` individuais, gera `preview_mesas_a1.png`, `preview_3d_montada.png` e `GUIA_DE_MONTAGEM.md` com tabela completa de corte do acetato.
+5. **Testes e Validação Real:**
+   * Criado `testes/test_engenharia_e_divisor.py` (incluindo simulação completa de um **prédio de 8 andares com 80 cm de altura** na escala `1:30`!).
+   * Projeto-piloto **Madalosso na escala 1:150** gerado em `saida/madalosso_1_150/`: `56,8 × 21,0 × 7,2 cm`, **52 peças** (0 inválidas, 0 fora da mesa), **15 mesas `.3mf`** (apenas 2 com AMS), **53 cortes de acetato**, consumo estimado de `~799 g` de PLA.
+
+### Próximo passo planejado (Fase 7)
+* Aguardar o usuário abrir um dos `.3mf` no Bambu Studio e imprimir a peça-teste de calibração (`saida/calibracao/calibrador_completo_bambu_a1.stl`) para confirmar a folga ideal no filamento dele.
+* Quando o usuário receber o IFC (e renders) do prédio de 8 andares, rodar o pipeline real e adicionar refinamentos visuais específicos (como sacadas/guarda-corpos/brises salientes do prédio).
