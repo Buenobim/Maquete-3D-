@@ -1,0 +1,30 @@
+# ==============================================================================
+# ARQUIVO: requirements.txt
+# PARA QUE SERVE: Lista de todas as ferramentas (bibliotecas) em Python que o
+# nosso motor de maquete 3D precisa para funcionar. Basta instalar esta lista
+# uma única vez para tudo rodar perfeitamente.
+# ==============================================================================
+
+# Motor principal para ler arquivos BIM (.ifc)
+ifcopenshell>=0.8.0
+
+# Motor matemático para cortes 3D, encaixes e garantia de malha 100% fechada
+manifold3d>=3.0.0
+
+# Manipulação e inspeção de malhas 3D (STL, medidas, volume, validação)
+trimesh>=4.4.0
+
+# Matemática numérica e geometria 2D (projeção de fachadas, janelas e anéis)
+numpy>=1.26.0
+shapely>=2.0.0
+scipy>=1.13.0
+
+# Geração de imagens de pré-visualização (mesas da Bambu A1 e cortes)
+matplotlib>=3.9.0
+pillow>=10.4.0
+
+# Empacotamento de arquivos .3mf para Bambu Studio
+lxml>=5.2.0
+
+# Ferramenta de testes automatizados para garantir que nada quebre
+pytest>=8.2.0

@@ -1,0 +1,30 @@
+# ==============================================================================
+# ARQUIVO: .gitignore
+# PARA QUE SERVE: Diz ao Git quais pastas e arquivos NÃO devem ser enviados
+# para o GitHub. Isso protege os projetos privados dos clientes (.ifc e renders)
+# e evita subir arquivos pesados e temporários da impressão 3D.
+# ==============================================================================
+
+# Pastas com arquivos de clientes e peças geradas (privacidade e tamanho)
+entrada/
+saida/
+
+# Ambiente virtual do Python e arquivos temporários gerados pelo Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Arquivos pesados de BIM e impressão 3D soltos na raiz por acidente
+*.ifc
+*.stl
+*.3mf
+*.obj
+
+# Arquivos temporários do Windows e editores
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
