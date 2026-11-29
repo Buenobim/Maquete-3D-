@@ -431,22 +431,22 @@ def gerar_apresentacao_comercial_html(
       <div class="section-tag">Personalização para Aprovação</div>
       <h2>Opções de Acabamento Disponíveis</h2>
       <div class="options">
-        <div class="opt">
-          <h3>Opção A — Branco Arquitetônico</h3>
+        <div class="opt featured">
+          <h3>Opção Principal — Branco Arquitetônico Iluminado</h3>
           <ul>
-            <li>Visual clássico de estúdio de arquitetura</li>
-            <li>Esquadrias em grafite escuro (destaque limpo)</li>
-            <li>Iluminação LED branco quente (3000K)</li>
-            <li>Base integrada com cabo oculto</li>
+            <li>Visual clássico de estúdio de arquitetura em PLA branco fosco</li>
+            <li>Esquadrias em grafite escuro destacando cada abertura</li>
+            <li>Iluminação interna LED branco quente (3000K) + acetato fosco</li>
+            <li>Marquises, platibandas, claraboias e barrilete 100% fiéis ao IFC</li>
           </ul>
         </div>
-        <div class="opt featured">
-          <h3>Opção B — Acabamento Personalizado (Recomendada)</h3>
+        <div class="opt">
+          <h3>Opção B — Acabamento Colorido / Pintura Real</h3>
           <ul>
-            <li>Pintura arquitetônica fiel às cores do projeto/render</li>
-            <li>Detalhes finos de esquadria impressos direto em 2ª cor</li>
-            <li>Iluminação LED interno com difusão em acetato fosco</li>
-            <li>Tampa superior removível para manutenção eterna</li>
+            <li>Pintura arquitetônica personalizada conforme o render da obra</li>
+            <li>Mesma engenharia modular com encaixes ocultos de precisão</li>
+            <li>Iluminação LED interno com difusão suave sem pontos marcados</li>
+            <li>Tampa superior removível para manutenção eterna do LED</li>
           </ul>
         </div>
         <div class="opt">

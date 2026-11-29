@@ -1,6 +1,6 @@
 # ARQUITETURA — Maquete3D (IFC + Renders → Maquete Profissional para Bambu Lab A1)
 
-> **Status:** Versão 1.0 — Pronta para revisão e aprovação do usuário.  
+> **Status:** Versão 2.0 — Aprovada pelo usuário (Evolução para Geometria 3D Real Externa do IFC).  
 > **Repositório GitHub:** `https://github.com/Buenobim/Maquete-3D-.git`  
 > **Princípio de Construção:** Mateus 7:24-27 — Construir sobre a rocha: módulos simples, bem separados, testáveis, com malhas 3D matematicamente fechadas e zero gambiarra.
 
@@ -42,48 +42,47 @@ Todos os valores abaixo ficam centralizados em `src/config.py` e podem ser ajust
 
 ---
 
-## 3. Engenharia da Maquete: Sistema Híbrido ("Esqueleto + Chapas de Fachada")
+## 3. Engenharia da Maquete (v2.0): Geometria 3D Real do IFC + Sistema Híbrido
 
-Em vez de imprimir um prédio alto em pé (o que causaria vibração na mesa da A1, excesso de suportes e marcas feias de camada), o sistema desmonta o prédio de forma inteligente em **5 famílias de peças**:
+> **Por que evoluímos da v1 para a v2 (com aprovação do usuário):** simplificar o prédio em caixas planas 2D apagava elementos essenciais da arquitetura (marquises salientes, degraus das platibandas/ACM, claraboias e bloco de caixa d'água/barrilete). Na **v2.0**, preservamos **100% da geometria 3D real da casca externa do arquivo IFC**, combinando-a com a modularidade para a Bambu Lab A1!
+
+O motor v2 separa a geometria 3D real do IFC em **5 famílias imprimíveis**, descartando apenas o miolo interno (paredes de drywall/alvenaria internas, banheiros, portas internas, móveis) e cercas/gradis de terreno:
 
 ```mermaid
 flowchart TD
-    IFC["Arquivo IFC do Prédio"] --> FILTRO["1. Descarta cômodos internos e móveis<br/>Mantém só a casca externa"]
-    RENDERS["Imagens Renderizadas (opcional)"] --> ANALISE["Análise Visual<br/>(Cores, AMS e detalhes ausentes no IFC)"]
-    FILTRO --> ESCALA["2. Aplica Escala / Altura Final<br/>(Ex: 80 cm de altura)"]
+    IFC["Arquivo IFC do Prédio"] --> FILTRO["1. Extrator 3D Real da Casca Externa<br/>Mantém paredes externas, platibandas/ACM,<br/>marquises, claraboias, barrilete e janelas reais"]
+    RENDERS["Prints / Renders Reais (opcional)"] --> ANALISE["Referência Visual Fiel 1:1<br/>(Capa de estúdio e conferência de detalhes)"]
+    FILTRO --> ESCALA["2. Aplica Escala / Altura Final + Espessura Mínima<br/>(Garante peças >= 1,6–2,0 mm p/ bico 0,4 mm)"]
     ANALISE --> ESCALA
-    ESCALA --> HIBRIDO["3. Engenharia Híbrida"]
+    ESCALA --> HIBRIDO["3. Engenharia Híbrida 3D Real (Branco Arquitetônico)"]
 
-    HIBRIDO --> CHAPAS["Chapas de Fachada<br/>(Deitadas na mesa, rebaixo p/ acetato,<br/>código gravado no verso)"]
-    HIBRIDO --> ANEIS["Anéis Estruturais Internos<br/>(Costelas vazadas + torre p/ LED)"]
-    HIBRIDO --> SALIENCIAS["Peças Salientes Separadas<br/>(Sacadas, brises, marquises c/ pinos)"]
-    HIBRIDO --> ACESSO["Base Técnica + Topo Removível<br/>(Passagem de fio + acesso ao LED)"]
+    HIBRIDO --> CASCA["Módulos da Casca Externa Real<br/>(Paredes externas, platibandas em degrau,<br/>frisos ACM e vãos exatos das janelas)"]
+    HIBRIDO --> SALIENCIAS["Peças Salientes Separadas<br/>(Marquises, claraboias e barrilete<br/>impressos sem suporte + encaixe)"]
+    HIBRIDO --> ESQUADRIAS["Esquadrias Escuras (AMS Slot 2)<br/>(Molduras reais das janelas externas)"]
+    HIBRIDO --> ANEIS["Base Técnica + Anel/Torre LED + Cobertura Removível<br/>(Miolo 100% oco, fio oculto e acesso ao LED)"]
 
-    CHAPAS --> DIVISOR["4. Corte Inteligente <= 240x240 mm<br/>(Nas linhas naturais + encaixes 0,20 mm)"]
-    ANEIS --> DIVISOR
+    CASCA --> DIVISOR["4. Corte Inteligente <= 240x240 mm<br/>(Encaixes dovetail/pinos 0,20 mm)"]
     SALIENCIAS --> DIVISOR
-    ACESSO --> DIVISOR
+    ESQUADRIAS --> DIVISOR
+    ANEIS --> DIVISOR
 
-    DIVISOR --> SAIDA["5. Exportação Final<br/>(.3mf multi-mesa Bambu A1 + STLs + Guia)"]
+    DIVISOR --> SAIDA["5. Exportação Final + Apresentação Cliente<br/>(.3mf Bambu A1 + STLs + Renders 3D Reais + HTML/PDF)"]
 ```
 
-### Detalhamento das 5 famílias de peças
+### Detalhamento das 5 famílias de peças (v2.0)
 
-1. **Chapas de Fachada (impressas DEITADAS na mesa):**
-   * Face externa virada para cima (detalhes, frisos e esquadrias perfeitos, sem suportes).
-   * Face interna (encostada na mesa) possui **rebaixo ao redor de cada janela** para encaixe do acetato fosco e **código gravado em baixo-relevo** (ex: `FN-01` = Fachada Norte, Módulo 1).
-   * Quando houver detalhe na **AMS** (ex: esquadria preta ou brise amadeirado), ele é gerado como sub-volume separado em cima da chapa, trocando de cor apenas nas camadas finais (quase zero desperdício de filamento).
-2. **Anéis Estruturais Internos ("Costelas") + Coluna de LED:**
-   * Molduras horizontais vazadas a cada 1 ou 2 andares (economizam muito filamento comparadas a lajes maciças).
-   * Possuem **rasgos/pinos de alinhamento** que travam as 4 fachadas exatamente em 90°.
-   * O centro fica 100% oco com encaixe para uma **torre/tubo difusor central** onde se enrola ou cola a fita LED, iluminando todas as janelas por igual sem criar "pontos fortes" marcados no acetato.
-   * Suporta encaixe opcional de **divisórias bloqueadoras de luz** para simular alguns andares/apartamentos apagados e outros acesos.
-3. **Peças Salientes Separadas (Sacadas, Marquises, Brises, Guarda-Corpos):**
-   * Elementos que avançam para fora da parede são separados para imprimir **planos (sem suporte)** e encaixar na fachada por pinos/furos. Isso facilita enormemente a pintura antes da montagem final.
-4. **Base Técnica (Fundo):**
-   * Placa firme de apoio do prédio com **canal/cavidade oculta por baixo** para passar o fio da fonte do LED e alojar interruptor/conector sem aparecer.
-5. **Topo / Cobertura Removível:**
-   * Encaixa no anel superior por batente de precisão (sem precisar colar), permitindo abrir a maquete por cima a qualquer momento para trocar ou consertar a fita LED.
+1. **Casca Externa Real em Módulos (100% fiel ao IFC):**
+   * Usa as malhas 3D verdadeiras das paredes externas, platibandas com seus degraus exatos e faixas de ACM (com engrossamento automático quando um revestimento fica fino demais na escala, ex: ACM de 5 cm).
+   * Miolo interno 100% vazio (paredes internas descartadas) para economizar filamento e deixar a luz do LED circular livremente até todas as janelas com acetato fosco colado por trás.
+   * Quando o prédio excede `228 × 228 mm`, é fatiado automaticamente com **encaixes rabo-de-andorinha (*dovetail*) / pinos** com folga `±0,20 mm`.
+2. **Peças Salientes Separadas (Marquises, Claraboias e Barrilete/Caixa d'Água):**
+   * Elementos que avançam para fora da fachada (como marquises) ou sobressaem sobre a cobertura (claraboias e barrilete) são separados automaticamente da casca principal para imprimir **sem suportes feios** e encaixar/colar perfeitamente na posição exata!
+3. **Esquadrias e Detalhes AMS (Branco Arquitetônico + Grafite Escuro):**
+   * Estilo padrão de apresentação: **Branco Arquitetônico** (PLA branco fosco) com **esquadrias escuras** das janelas externas separadas para o **Slot 2 da AMS** (ou pintáveis se preferir 1 cor só).
+4. **Base Técnica Oca + Anel/Torre Central de LED:**
+   * Base sob medida acompanhando o contorno real do prédio com cavidade inferior oca e canal escondido para sair o fio da fonte do LED + torre central vazada para enrolar a fita LED em 360°.
+5. **Cobertura / Topo Removível:**
+   * Lajes de cobertura reais do IFC preparadas para apoiar por cima sem cola definitiva (ou com batente interno), permitindo abrir para manutenção do LED.
 
 ---
 

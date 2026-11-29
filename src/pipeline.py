@@ -25,15 +25,17 @@ import json
 from pathlib import Path
 
 from src.config import PASTA_SAIDA, obter_configuracao_padrao
-from src.engenharia_maquete import gerar_pecas_maquete
-from src.extrator_envoltoria import extrair_envoltoria_ifc
+from src.engenharia_maquete import gerar_pecas_maquete, gerar_pecas_maquete_3d_real
+from src.extrator_envoltoria import extrair_envoltoria_ifc, extrair_modelo_3d_real
 from src.gerador_guia import gerar_apresentacao_comercial_html, gerar_guia_montagem
 from src.montador_bambu import exportar_projeto_bambu
 from src.visualizador import (
     gerar_catalogo_todas_pecas,
     gerar_preview_3d_montada,
     gerar_preview_mesas_a1,
+    gerar_render_3d_real_sombreado,
     gerar_vista_explodida_3d,
+    gerar_vista_explodida_3d_real,
 )
 
 
@@ -44,8 +46,9 @@ def executar_pipeline_completo(
     altura_desejada_cm: float | None = None,
     usar_ams_esquadrias: bool = True,
     folga_encaixe_mm: float | None = None,
+    modo_3d_real: bool = True,
 ) -> dict:
-    """Executa o fluxo completo IFC -> Maquete pronta para Bambu Lab A1."""
+    """Executa o fluxo completo IFC -> Maquete pronta para Bambu Lab A1 (v2.0 3D Real por padrão)."""
     caminho_ifc = Path(caminho_ifc)
     if pasta_saida is None:
         pasta_saida = PASTA_SAIDA / caminho_ifc.stem
@@ -55,26 +58,41 @@ def executar_pipeline_completo(
     if folga_encaixe_mm is not None:
         cfg_maq.folga_encaixe_mm = folga_encaixe_mm
 
-    # Etapa 1 (Fase 3): Extrai a casca externa limpa do IFC
+    # Sempre gera o comparativo visual de limpeza da envoltória (Antes vs. Depois)
     envoltoria, preview_env = extrair_envoltoria_ifc(caminho_ifc, pasta_saida)
 
-    # Etapa 2 (Fases 4 e 5): Gera todas as peças híbridas divididas p/ Bambu A1
-    projeto = gerar_pecas_maquete(
-        envoltoria=envoltoria,
-        escala_denominador=escala_denominador,
-        altura_desejada_cm=altura_desejada_cm,
-        usar_ams_esquadrias=usar_ams_esquadrias,
-        cfg_a1=cfg_a1,
-        cfg_maq=cfg_maq,
-    )
+    if modo_3d_real:
+        # Motor v2.0: preserva 100% da geometria 3D real externa (marquises, platibandas, claraboias, barrilete)
+        modelo_real = extrair_modelo_3d_real(caminho_ifc, pasta_saida)
+        projeto = gerar_pecas_maquete_3d_real(
+            modelo_real=modelo_real,
+            escala_denominador=escala_denominador,
+            altura_desejada_cm=altura_desejada_cm,
+            usar_ams_esquadrias=usar_ams_esquadrias,
+            cfg_a1=cfg_a1,
+            cfg_maq=cfg_maq,
+        )
+    else:
+        projeto = gerar_pecas_maquete(
+            envoltoria=envoltoria,
+            escala_denominador=escala_denominador,
+            altura_desejada_cm=altura_desejada_cm,
+            usar_ams_esquadrias=usar_ams_esquadrias,
+            cfg_a1=cfg_a1,
+            cfg_maq=cfg_maq,
+        )
 
-    # Etapa 3 (Fase 6): Valida malhas, organiza mesas da A1 e exporta .3mf + .stl
+    # Etapa 3: Valida malhas, organiza mesas da A1 e exporta .3mf + .stl
     resumo_exp = exportar_projeto_bambu(projeto, pasta_saida, cfg_a1)
 
-    # Etapa 4 (Fase 6): Gera imagens de pré-visualização, catálogo real, vista explodida, guia e apresentação comercial
+    # Etapa 4: Gera imagens de pré-visualização 3D reais, catálogo de peças, guia e apresentação comercial
     preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
-    preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
-    preview_explodida = gerar_vista_explodida_3d(envoltoria, projeto.escala_denominador, pasta_saida / "preview_vista_explodida.png")
+    if modo_3d_real and projeto.montagem_3d_real:
+        preview_3d = gerar_render_3d_real_sombreado(projeto, pasta_saida / "preview_3d_montada.png")
+        preview_explodida = gerar_vista_explodida_3d_real(projeto, pasta_saida / "preview_vista_explodida.png")
+    else:
+        preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
+        preview_explodida = gerar_vista_explodida_3d(envoltoria, projeto.escala_denominador, pasta_saida / "preview_vista_explodida.png")
     preview_catalogo = gerar_catalogo_todas_pecas(projeto.pecas, pasta_saida / "preview_catalogo_pecas.png")
     guia_md = gerar_guia_montagem(projeto, resumo_exp, pasta_saida / "GUIA_DE_MONTAGEM.md", cfg_maq)
 

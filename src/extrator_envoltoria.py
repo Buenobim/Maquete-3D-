@@ -757,3 +757,328 @@ if __name__ == "__main__":
     for v in env.volumes:
         print(f"  Vol {v.indice} ({v.nome}): z={v.z_base_m}..{v.z_topo_m}m | área={v.area_m2}m² | {len(v.fachadas)} chapas")
     print(f"Preview salvo em: {prev}")
+
+
+# ==============================================================================
+# EVOLUÇÃO v2.0 — EXTRAÇÃO DE GEOMETRIA 3D REAL EXTERNA DO IFC
+# (Mantém 100% de fidelidade a marquises, degraus de platibanda, ACM,
+#  claraboias, barrilete/caixa d'água e todas as aberturas reais do prédio!)
+# ==============================================================================
+
+# Camadas cosméticas finas ou itens de terreno que poluem a impressão 3D e devem ser ignorados na v2
+PALAVRAS_COSMETICAS_OU_TERRENO = (
+    "GRADIL",
+    "CERCA",
+    "PORTÃO",
+    "PORTAO",
+    "NÃO APARECE",
+    "NAO APARECE",
+    "PINTURA",
+    "REBOCO",
+    "CERÂMICA",
+    "CERAMICA",
+    "CHAPISCO",
+    "MASSA",
+    "GESSO",
+    "FORRO",
+    "CONTRAPISO",
+    "GRAMA",
+    "BRITA",
+    "PLATAFORMA",
+    "CALÇADA",
+    "CALCADA",
+)
+
+
+@dataclass
+class ElementoMalha3D:
+    """Guarda a malha 3D real de um elemento externo extraído diretamente do IFC (em metros, zerado na origem)."""
+
+    papel: str                  # 'parede_externa', 'marquise', 'cobertura', 'claraboia', 'esquadria'
+    nome_ifc: str
+    vertices_m: np.ndarray      # Array Nx3 em metros (já zerado em min_x, min_y, z_solo)
+    faces: np.ndarray           # Array Mx3 de índices de triângulos
+    vmin_m: tuple[float, float, float]
+    vmax_m: tuple[float, float, float]
+
+
+# Explicação simples da classe acima:
+# Armazena o desenho 3D verdadeiro de uma peça do IFC (como uma marquise, uma
+# parede externa com janela vazada, uma claraboia ou um telhado) já com as medidas zeradas.
+
+
+@dataclass
+class ModeloRealExtraido:
+    """Conjunto completo da geometria 3D real externa do prédio pronta para a Engenharia v2."""
+
+    arquivo_origem: str
+    origem_xyz_m: tuple[float, float, float]
+    dimensoes_m: tuple[float, float, float]
+    poligono_base_xy_m: list[tuple[float, float]]
+    total_elementos_lidos: int
+    paredes_externas_mantidas: int
+    paredes_internas_descartadas: int
+    elementos: list[ElementoMalha3D] = field(default_factory=list)
+
+
+# Explicação simples da classe acima:
+# É a "caixa completa" da v2 que reúne todas as peças reais do lado de fora do
+# prédio (paredes, platibandas, marquises, claraboias, telhados e esquadrias)
+# deixando todo o miolo interno de fora para economizar filamento e caber o LED.
+
+
+def _eh_cosmetico_ou_terreno(elemento) -> bool:
+    """Retorna True se o elemento for camada fina de pintura/reboco, piso de terreno ou cerca."""
+    texto = f"{elemento.Name or ''} {getattr(elemento, 'ObjectType', '') or ''}".upper()
+    return any(p in texto for p in PALAVRAS_COSMETICAS_OU_TERRENO)
+
+
+# Explicação simples da função acima:
+# Filtra fora "camadas de tinta", rebocos de 1 cm, grama, calçada e cercas para
+# deixar só a estrutura real que importa na maquete 3D.
+
+
+def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -> ModeloRealExtraido:
+    """
+    Extrator v2.0 (100% fiel à geometria 3D real do IFC):
+    1) Lê paredes estruturais/alvenaria/ACM, lajes/telhados, janelas e portas reais;
+    2) Identifica o contorno fechado do edifício principal (removendo muros de divisa
+       e pequenos anexos/guaritas isolados);
+    3) Mantém TODAS as paredes externas (incluindo degraus de platibanda, faixas de ACM,
+       muretas de claraboias e bloco de barrilete/caixa d'água), descartando o miolo interno;
+    4) Separa automaticamente marquises salientes, claraboias, coberturas e esquadrias externas!
+    """
+    caminho_ifc = Path(caminho_ifc)
+    if pasta_saida is None:
+        pasta_saida = PASTA_SAIDA / caminho_ifc.stem
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+
+    modelo = ifcopenshell.open(str(caminho_ifc))
+
+    # 1. Seleciona elementos candidatos ignorando tintas, rebocos, contrapisos e cercas
+    paredes_cand = [w for w in modelo.by_type("IfcWall") if not _eh_cosmetico_ou_terreno(w)]
+    telhados_cand = [r for r in modelo.by_type("IfcRoof") if not _eh_cosmetico_ou_terreno(r)]
+    lajes_cand = [s for s in modelo.by_type("IfcSlab") if not _eh_cosmetico_ou_terreno(s)]
+    janelas_cand = [w for w in modelo.by_type("IfcWindow") if not _eh_cosmetico_ou_terreno(w)]
+    portas_cand = [d for d in modelo.by_type("IfcDoor") if not _eh_cosmetico_ou_terreno(d)]
+
+    vistos: set[int] = set()
+    todos_cand = []
+    for el in paredes_cand + telhados_cand + lajes_cand + janelas_cand + portas_cand:
+        if el.id() not in vistos:
+            vistos.add(el.id())
+            todos_cand.append(el)
+
+    settings = ifcopenshell.geom.settings()
+    settings.set(settings.USE_WORLD_COORDS, True)
+    num_threads = max(1, min(8, os.cpu_count() or 4))
+    iterador = ifcopenshell.geom.iterator(settings, modelo, num_threads, include=todos_cand)
+
+    itens_geo: list[dict] = []
+    if iterador.initialize():
+        while True:
+            try:
+                shape = iterador.get()
+                verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+                faces = np.asarray(shape.geometry.faces, dtype=np.int32).reshape(-1, 3)
+                if len(verts) >= 3 and len(faces) >= 1:
+                    el = modelo.by_id(shape.id)
+                    vmin = verts.min(axis=0)
+                    vmax = verts.max(axis=0)
+                    from shapely.geometry import MultiPoint
+                    poly_2d = MultiPoint(verts[:, :2]).convex_hull
+                    if not poly_2d.is_valid or poly_2d.area < 1e-4:
+                        poly_2d = box(vmin[0], vmin[1], vmax[0], vmax[1])
+                    itens_geo.append(
+                        {
+                            "id": shape.id,
+                            "tipo": el.is_a(),
+                            "nome": el.ObjectType or el.Name or el.is_a(),
+                            "verts": verts,
+                            "faces": faces,
+                            "vmin": vmin,
+                            "vmax": vmax,
+                            "poly_2d": poly_2d,
+                        }
+                    )
+            except Exception:
+                pass
+            if not iterador.next():
+                break
+
+    paredes_geo = [i for i in itens_geo if i["tipo"] in ("IfcWall", "IfcWallStandardCase")]
+    if not paredes_geo:
+        raise RuntimeError("Nenhuma parede estrutural válida encontrada no IFC.")
+
+    # 2. Encontra o contorno fechado do corpo PRINCIPAL do edifício (eliminando muros de divisa e guaritas/anexos finos!)
+    uniao_p = unary_union([p["poly_2d"].buffer(0.85, join_style=2) for p in paredes_geo])
+    if isinstance(uniao_p, MultiPolygon):
+        uniao_p = max(uniao_p.geoms, key=lambda g: g.area)
+    casca_bruta = Polygon(uniao_p.exterior).buffer(-0.85, join_style=2)
+    if isinstance(casca_bruta, MultiPolygon):
+        casca_bruta = max(casca_bruta.geoms, key=lambda g: g.area)
+
+    # Abertura morfológica de 4,5 m remove muros soltos e pequenos abrigos laterais sem deformar o prédio principal
+    corpo_principal = remover_muros_soltos_de_divisa(casca_bruta, espessura_minima_corpo_m=4.5)
+    corpo_principal = corpo_principal.simplify(0.25, preserve_topology=True)
+    if isinstance(corpo_principal, MultiPolygon):
+        corpo_principal = max(corpo_principal.geoms, key=lambda g: g.area)
+    if not corpo_principal.exterior.is_ccw:
+        corpo_principal = Polygon(list(corpo_principal.exterior.coords)[::-1])
+
+    # Calcula cota real do solo do prédio principal (percentil 5% das paredes dentro do corpo principal)
+    paredes_no_corpo = [p for p in paredes_geo if corpo_principal.buffer(1.2).intersects(p["poly_2d"])]
+    z_solo = float(np.percentile([p["vmin"][2] for p in paredes_no_corpo], 5))
+    z_topo_max = float(max(p["vmax"][2] for p in paredes_no_corpo))
+    altura_total_m = z_topo_max - z_solo
+
+    # Também calcula contornos externos por fatia de altura (para capturar recuos do 2º andar!)
+    contornos_por_z: list[tuple[float, float, Polygon]] = []
+    faixas_z = [
+        (z_solo, z_solo + altura_total_m * 0.48),
+        (z_solo + altura_total_m * 0.48, z_topo_max + 0.5),
+    ]
+    for z0, z1 in faixas_z:
+        pf = [p for p in paredes_no_corpo if p["vmax"][2] >= z0 + 0.5 and p["vmin"][2] <= z1 - 0.5]
+        if not pf:
+            continue
+        u = unary_union([p["poly_2d"].buffer(0.85, join_style=2) for p in pf])
+        if isinstance(u, MultiPolygon):
+            u = max(u.geoms, key=lambda g: g.area)
+        c = remover_muros_soltos_de_divisa(Polygon(u.exterior).buffer(-0.85, join_style=2), espessura_minima_corpo_m=3.8)
+        contornos_por_z.append((z0, z1, c))
+
+    # 3. Classifica TODOS os elementos externos reais em suas 5 funções!
+    elementos_brutos: list[tuple[str, dict]] = []
+    paredes_mantidas = 0
+    paredes_descartadas = 0
+
+    for item in itens_geo:
+        tipo = item["tipo"]
+        nome_up = item["nome"].upper()
+        z_min = float(item["vmin"][2])
+        z_max = float(item["vmax"][2])
+        poly = item["poly_2d"]
+
+        # Descarta qualquer objeto completamente fora da vizinhança do prédio principal (ex: guaritas/terreno)
+        if not corpo_principal.buffer(6.5).intersects(poly):
+            if tipo in ("IfcWall", "IfcWallStandardCase"):
+                paredes_descartadas += 1
+            continue
+
+        # A) PAREDES EXTERNAS + PLATIBANDAS EM DEGRAU + ACM + BARRILETE + MURETAS DE CLARABOIAS
+        if tipo in ("IfcWall", "IfcWallStandardCase"):
+            # Exige que a parede esteja realmente no corpo principal do prédio (elimina muros soltos saindo do lote)
+            if not corpo_principal.buffer(0.55).contains(poly.centroid):
+                paredes_descartadas += 1
+                continue
+
+            # Verifica se toca a borda externa em qualquer faixa de altura onde existe
+            eh_externa = False
+            for z0, z1, cont in contornos_por_z:
+                if z_max >= z0 + 0.3 and z_min <= z1 - 0.3:
+                    if cont.exterior.distance(poly) <= 0.95:
+                        eh_externa = True
+                        break
+
+            # Paredes de cobertura (platibandas internas entre degraus, muretas de claraboias e caixa d'água/barrilete)
+            # ou chapas de revestimento ACM entram sempre!
+            if "ACM" in nome_up or z_min >= (z_solo + altura_total_m * 0.58):
+                eh_externa = True
+
+            # Descarta drywall fino interno nos andares de baixo
+            if "DRYWALL" in nome_up and not (corpo_principal.exterior.distance(poly) <= 0.6):
+                eh_externa = False
+
+            if eh_externa:
+                elementos_brutos.append(("parede_externa", item))
+                paredes_mantidas += 1
+            else:
+                paredes_descartadas += 1
+
+        # B) TELHADOS, MARQUISES E CLARABOIAS (IfcRoof e IfcSlab elevados — ignora rampas/pisos que nascem no chão!)
+        elif tipo in ("IfcRoof", "IfcSlab"):
+            # Ignora pisos térreos e rampas de calçada que começam junto ao chão (z_min < z_solo + 1,5 m)
+            if z_min < z_solo + 1.5:
+                continue
+
+            # Exige estar encostado ou sobre o corpo principal do prédio (descarta lajes de guaritas/anexos distantes)
+            if not corpo_principal.buffer(0.6).intersects(poly):
+                continue
+
+            area_tot = max(poly.area, 1e-4)
+            area_fora = poly.difference(corpo_principal.buffer(0.15)).area
+            fracao_fora = area_fora / area_tot
+
+            if "TRANSLUCIDA" in nome_up or "CLARABOIA" in nome_up:
+                elementos_brutos.append(("claraboia", item))
+            elif fracao_fora >= 0.38 and area_fora >= 1.5 and ("TELHADO" in nome_up or "LAJE" in nome_up):
+                # Laje ou telhado saliente projetado para FORA das paredes (e elevado!) = MARQUISE!
+                elementos_brutos.append(("marquise", item))
+            elif tipo == "IfcRoof" or "TELHADO" in nome_up:
+                elementos_brutos.append(("cobertura", item))
+            elif z_min >= z_solo + altura_total_m * 0.55 and area_tot >= 8.0:
+                # Laje elevada de cobertura ou tampa do barrilete
+                elementos_brutos.append(("cobertura", item))
+
+        # C) JANELAS E PORTAS EXTERNAS (esquadrias grafite + mapa de iluminação LED)
+        elif tipo in ("IfcWindow", "IfcDoor"):
+            eh_ext_ab = any(
+                (z_max >= z0 + 0.2 and z_min <= z1 - 0.2 and cont.exterior.distance(poly) <= 0.95)
+                for z0, z1, cont in contornos_por_z
+            )
+            if eh_ext_ab:
+                elementos_brutos.append(("esquadria", item))
+
+    if not elementos_brutos:
+        raise RuntimeError("Nenhum elemento externo 3D foi classificado neste IFC.")
+
+    # 4. Zera todas as coordenadas na origem (min_x, min_y, z_solo) para trabalhar sempre positivo
+    todos_v = np.vstack([it["verts"] for _, it in elementos_brutos])
+    min_x = float(todos_v[:, 0].min())
+    min_y = float(todos_v[:, 1].min())
+    max_x = float(todos_v[:, 0].max())
+    max_y = float(todos_v[:, 1].max())
+    max_z = float(todos_v[:, 2].max())
+
+    elementos_finais: list[ElementoMalha3D] = []
+    for papel, it in elementos_brutos:
+        v_rel = it["verts"].copy()
+        v_rel[:, 0] -= min_x
+        v_rel[:, 1] -= min_y
+        v_rel[:, 2] = np.maximum(0.0, v_rel[:, 2] - z_solo)
+        vmin = tuple(round(float(x), 4) for x in v_rel.min(axis=0))
+        vmax = tuple(round(float(x), 4) for x in v_rel.max(axis=0))
+        elementos_finais.append(
+            ElementoMalha3D(
+                papel=papel,
+                nome_ifc=it["nome"],
+                vertices_m=v_rel,
+                faces=it["faces"].copy(),
+                vmin_m=vmin,
+                vmax_m=vmax,
+            )
+        )
+
+    poligono_base_rel = [
+        (round(float(x) - min_x, 3), round(float(y) - min_y, 3))
+        for x, y in list(corpo_principal.exterior.coords)[:-1]
+    ]
+
+    return ModeloRealExtraido(
+        arquivo_origem=caminho_ifc.name,
+        origem_xyz_m=(round(min_x, 3), round(min_y, 3), round(z_solo, 3)),
+        dimensoes_m=(round(max_x - min_x, 3), round(max_y - min_y, 3), round(max_z - z_solo, 3)),
+        poligono_base_xy_m=poligono_base_rel,
+        total_elementos_lidos=len(itens_geo),
+        paredes_externas_mantidas=paredes_mantidas,
+        paredes_internas_descartadas=paredes_descartadas,
+        elementos=elementos_finais,
+    )
+
+
+# Explicação simples da função acima:
+# É o novo motor v2 de extração: lê o IFC de verdade e separa automaticamente
+# a casca externa real (com todos os degraus de platibanda, ACM e barrilete),
+# as marquises salientes, as claraboias, os telhados e as janelas externas —
+# jogando fora todo o miolo interno e cercas!

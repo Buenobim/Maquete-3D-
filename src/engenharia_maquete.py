@@ -49,7 +49,14 @@ from src.divisor_pecas import (
     dividir_solido_para_mesa_a1,
     gerar_texto_baixo_relevo,
 )
-from src.extrator_envoltoria import EnvoltoriaExtraida, SegmentoFachada, VolumePavimento
+from src.extrator_envoltoria import (
+    ElementoMalha3D,
+    EnvoltoriaExtraida,
+    ModeloRealExtraido,
+    SegmentoFachada,
+    VolumePavimento,
+)
+import trimesh
 
 
 @dataclass
@@ -98,6 +105,8 @@ class ProjetoMaquetePronto:
     dimensoes_maquete_cm: tuple[float, float, float]
     pecas: list[PecaPronta] = field(default_factory=list)
     cortes_acetato: list[CorteAcetato] = field(default_factory=list)
+    montagem_3d_real: dict[str, mf.Manifold] = field(default_factory=dict)
+    janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
 
 
 # Explicação simples da classe acima:
@@ -739,3 +748,374 @@ def gerar_pecas_maquete(
 # É a linha de montagem completa da engenharia: você informa o prédio limpo e a
 # escala (ou a altura em cm, tipo "80 cm") e ela devolve todas as peças 3D
 # prontas para fatiar + a lista completa de cortes do acetato fosco!
+
+
+# ==============================================================================
+# EVOLUÇÃO v2.0 — ENGENHARIA HÍBRIDA A PARTIR DA GEOMETRIA 3D REAL DO IFC
+# (Preserva 100% de fidelidade a marquises, degraus de platibanda, ACM,
+#  barrilete/caixa d'água, claraboias e todas as janelas reais dos 2 andares!)
+# ==============================================================================
+
+
+def _garantir_espessura_minima_verts(verts_mm: np.ndarray, espessura_min_mm: float) -> np.ndarray:
+    """
+    Se uma peça real do IFC ficou fina demais na escala (ex: telhado de 1 cm ou
+    placa ACM de 5 cm virando < 1 mm em 1:150), engrossa suavemente apenas o eixo
+    mais fino ao redor do centro da peça para o bico de 0,4 mm imprimir firme!
+    """
+    v = verts_mm.copy()
+    vmin = v.min(axis=0)
+    vmax = v.max(axis=0)
+    ext = vmax - vmin
+
+    for eixo in range(3):
+        if ext[eixo] < espessura_min_mm:
+            centro = (vmin[eixo] + vmax[eixo]) / 2.0
+            if ext[eixo] > 1e-4:
+                fator = espessura_min_mm / ext[eixo]
+                v[:, eixo] = centro + (v[:, eixo] - centro) * fator
+            else:
+                # Geometria plana (espessura zero) -> será tratada no fallback de caixa
+                pass
+    return v
+
+
+# Explicação simples da função acima:
+# Impede que paredes finas ou chapas de ACM sumam no fatiador: se alguma dimensão
+# ficou menor que 2 mm depois de reduzir para a escala, ela é reforçada para 2 mm
+# sem mover o centro da peça nem apagar os furos das janelas!
+
+
+def _malha_para_manifold_seguro(
+    verts_mm: np.ndarray,
+    faces: np.ndarray,
+    espessura_min_mm: float = 2.0,
+) -> mf.Manifold | None:
+    """
+    Converte a malha 3D real de um elemento do IFC para um sólido Manifold3D 100%
+    fechado (watertight), aplicando engrossamento mínimo e reparo automático.
+    """
+    if len(verts_mm) < 4 or len(faces) < 4:
+        return None
+
+    v_adj = _garantir_espessura_minima_verts(verts_mm, espessura_min_mm)
+
+    try:
+        malha = trimesh.Trimesh(vertices=v_adj, faces=faces, process=True)
+        if len(malha.faces) < 4:
+            return None
+
+        if not malha.is_watertight:
+            trimesh.repair.fill_holes(malha)
+        trimesh.repair.fix_normals(malha)
+        if malha.volume < 0:
+            malha.invert()
+
+        mf_mesh = mf.Mesh(
+            vert_properties=np.asarray(malha.vertices, dtype=np.float32),
+            tri_verts=np.asarray(malha.faces, dtype=np.uint32),
+        )
+        sol = mf.Manifold(mf_mesh)
+        if not sol.is_empty() and sol.status() == mf.Error.NoError:
+            return sol
+    except Exception:
+        pass
+
+    # Fallback seguro: usa envoltório convexo fechado da peça (só se a malha original do Revit estava quebrada)
+    try:
+        hull = trimesh.Trimesh(vertices=v_adj, faces=faces, process=True).convex_hull
+        if hull.volume > 1.0:
+            mf_mesh = mf.Mesh(
+                vert_properties=np.asarray(hull.vertices, dtype=np.float32),
+                tri_verts=np.asarray(hull.faces, dtype=np.uint32),
+            )
+            sol = mf.Manifold(mf_mesh)
+            if not sol.is_empty() and sol.status() == mf.Error.NoError:
+                return sol
+    except Exception:
+        pass
+
+    return None
+
+
+# Explicação simples da função acima:
+# Pega cada parede, marquise, claraboia ou telhado do IFC, fecha qualquer
+# buraquinho invisível que veio do Revit e garante um sólido 3D perfeito p/ imprimir.
+
+
+def _agrupar_solidos_proximos(solidos: list[mf.Manifold], margem_mm: float = 3.0) -> list[mf.Manifold]:
+    """Une peças encostadas da mesma família (ex: 2 segmentos de uma mesma claraboia) em 1 bloco só."""
+    if not solidos:
+        return []
+    restantes = list(solidos)
+    grupos: list[list[mf.Manifold]] = []
+
+    def caixas_encostam(b1, b2, tol: float) -> bool:
+        return (
+            b1[0] <= b2[3] + tol and b2[0] <= b1[3] + tol
+            and b1[1] <= b2[4] + tol and b2[1] <= b1[4] + tol
+            and b1[2] <= b2[5] + tol and b2[2] <= b1[5] + tol
+        )
+
+    while restantes:
+        atual = [restantes.pop(0)]
+        mudou = True
+        while mudou:
+            mudou = False
+            i = 0
+            while i < len(restantes):
+                b_cand = restantes[i].bounding_box()
+                if any(caixas_encostam(g.bounding_box(), b_cand, margem_mm) for g in atual):
+                    atual.append(restantes.pop(i))
+                    mudou = True
+                else:
+                    i += 1
+        grupos.append(atual)
+
+    return [mf.Manifold.batch_boolean(g, mf.OpType.Add) if len(g) > 1 else g[0] for g in grupos]
+
+
+# Explicação simples da função acima:
+# Quando uma claraboia ou marquise foi desenhada no Revit em 2 metades encostadas,
+# esta função junta as metades em uma única peça sólida fácil de imprimir e colar!
+
+
+def gerar_pecas_maquete_3d_real(
+    modelo_real: ModeloRealExtraido,
+    escala_denominador: float | None = None,
+    altura_desejada_cm: float | None = None,
+    usar_ams_esquadrias: bool = True,
+    cfg_a1: ConfigImpressoraA1 | None = None,
+    cfg_maq: ConfigMaquete | None = None,
+) -> ProjetoMaquetePronto:
+    """
+    Orquestrador v2.0 (100% fiel à geometria 3D real do IFC):
+    Gera todas as peças reais prontas para a Bambu Lab A1:
+      - CASCA-xx: Corpo oco do prédio com paredes externas reais, degraus de
+        platibanda, faixas de ACM, barrilete e TODAS as janelas vazadas;
+      - MARQ-xx: Cada marquise saliente separada (imprime plana sem suportes!);
+      - CLARA-xx: Cada claraboia do telhado separada (deixa passar luz do LED!);
+      - COB-xx: Cobertura real em degraus removível (acesso fácil ao LED);
+      - BASE-xx: Base técnica oca com canal escondido para o cabo do LED;
+      - TORRE-LED-x: Torre central vazada para enrolar a fita LED em 360°.
+    """
+    if cfg_a1 is None or cfg_maq is None:
+        cfg_a1, cfg_maq = obter_configuracao_padrao()
+
+    lx_m, ly_m, lz_m = modelo_real.dimensoes_m
+    if altura_desejada_cm is not None and altura_desejada_cm > 0:
+        escala_denominador = (lz_m * 100.0) / altura_desejada_cm
+    elif escala_denominador is None:
+        escala_denominador = 150.0
+
+    fator_mm = 1000.0 / escala_denominador
+    limite_peca_mm = min(cfg_a1.area_segura_x_mm, cfg_a1.area_segura_y_mm) - 12.0
+
+    solidos_paredes: list[mf.Manifold] = []
+    solidos_marquises: list[mf.Manifold] = []
+    solidos_coberturas: list[mf.Manifold] = []
+    solidos_claraboias: list[mf.Manifold] = []
+    janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = []
+    cortes_acetato: list[CorteAcetato] = []
+
+    for elem in modelo_real.elementos:
+        verts_mm = elem.vertices_m * fator_mm
+
+        if elem.papel == "esquadria":
+            vmin_mm = verts_mm.min(axis=0)
+            vmax_mm = verts_mm.max(axis=0)
+            ext = vmax_mm - vmin_mm
+            larg_h = float(max(ext[0], ext[1]))
+            alt_v = float(ext[2])
+            if larg_h >= 2.2 and alt_v >= 2.2:
+                janelas_3d_mm.append((vmin_mm, vmax_mm))
+                tipo_ab = "porta" if "PORTA" in elem.nome_ifc.upper() else "janela"
+                cortes_acetato.append(
+                    CorteAcetato(
+                        codigo_peca="CASCA-EXT",
+                        tipo_abertura=tipo_ab,
+                        largura_vao_mm=round(larg_h, 1),
+                        altura_vao_mm=round(alt_v, 1),
+                        largura_corte_mm=round(larg_h + 4.0, 1),
+                        altura_corte_mm=round(alt_v + 4.0, 1),
+                    )
+                )
+            continue
+
+        esp_min = 2.0 if elem.papel in ("parede_externa", "cobertura") else 1.8
+        sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min)
+        if sol is None:
+            continue
+
+        if elem.papel == "parede_externa":
+            solidos_paredes.append(sol)
+        elif elem.papel == "marquise":
+            solidos_marquises.append(sol)
+        elif elem.papel == "cobertura":
+            solidos_coberturas.append(sol)
+        elif elem.papel == "claraboia":
+            solidos_claraboias.append(sol)
+
+    todas_pecas: list[PecaPronta] = []
+    montagem_3d_real: dict[str, mf.Manifold] = {}
+
+    def adicionar_pecas_divididas(
+        solido_completo: mf.Manifold,
+        prefixo: str,
+        categoria: str,
+        descricao: str,
+        usar_dovetail: bool = True,
+    ) -> None:
+        if solido_completo.is_empty():
+            return
+        partes = dividir_solido_para_mesa_a1(
+            solido_completo,
+            limite_mm=limite_peca_mm,
+            folga_mm=cfg_maq.folga_encaixe_mm,
+            usar_dovetail=usar_dovetail,
+        )
+        for idx, parte in enumerate(partes):
+            suf = f"-{chr(65 + idx)}" if len(partes) > 1 else ""
+            cod = f"{prefixo}{suf}"
+            parte_norm, _ = normalizar_peca_na_origem(parte)
+            b = parte_norm.bounding_box()
+            dims = (round(float(b[3] - b[0]), 2), round(float(b[4] - b[1]), 2), round(float(b[5] - b[2]), 2))
+            if max(dims[0], dims[1]) < 4.0 or parte_norm.volume() < 20.0:
+                continue
+            todas_pecas.append(
+                PecaPronta(
+                    codigo=cod,
+                    categoria=categoria,
+                    descricao=descricao,
+                    solido_base=parte_norm,
+                    dimensoes_mm=dims,
+                    volume_cm3=round(float(parte_norm.volume()) / 1000.0, 2),
+                )
+            )
+
+    # 1. CASCA EXTERNA REAL (paredes externas + degraus de platibanda + ACM + barrilete — 100% oca por dentro!)
+    if solidos_paredes:
+        casca_real = mf.Manifold.batch_boolean(solidos_paredes, mf.OpType.Add)
+        montagem_3d_real["casca"] = casca_real
+        adicionar_pecas_divididas(
+            casca_real,
+            "CASCA",
+            "fachada",
+            "Módulo real da casca externa (paredes, platibandas em degrau, ACM, barrilete e vãos de janela)",
+            usar_dovetail=True,
+        )
+
+    # 2. MARQUISES SALIENTES SEPARADAS (impressas planas sem suportes feios!)
+    marquises_agrupadas = _agrupar_solidos_proximos(solidos_marquises, margem_mm=2.5)
+    if marquises_agrupadas:
+        montagem_3d_real["marquises"] = mf.Manifold.batch_boolean(marquises_agrupadas, mf.OpType.Add)
+        for idx_m, marq in enumerate(marquises_agrupadas, start=1):
+            adicionar_pecas_divididas(
+                marq,
+                f"MARQ-{idx_m:02d}",
+                "marquise",
+                f"Marquise saliente #{idx_m} (peça separada sem suporte para encaixar/colar na fachada)",
+                usar_dovetail=True,
+            )
+
+    # 3. CLARABOIAS / DOMOS DO TELHADO SEPARADOS (deixam passar luz do LED pelo telhado!)
+    claraboias_agrupadas = _agrupar_solidos_proximos(solidos_claraboias, margem_mm=3.0)
+    if claraboias_agrupadas:
+        montagem_3d_real["claraboias"] = mf.Manifold.batch_boolean(claraboias_agrupadas, mf.OpType.Add)
+        for idx_c, clara in enumerate(claraboias_agrupadas, start=1):
+            adicionar_pecas_divididas(
+                clara,
+                f"CLARA-{idx_c:02d}",
+                "claraboia",
+                f"Claraboia de telhado #{idx_c} (encaixa sobre a cobertura c/ acetato fosco p/ luz LED)",
+                usar_dovetail=False,
+            )
+
+    # 4. COBERTURA REAL REMOVÍVEL (telhados reais em degrau — abre por cima para manutenção do LED!)
+    if solidos_coberturas:
+        cobertura_real = mf.Manifold.batch_boolean(solidos_coberturas, mf.OpType.Add)
+        montagem_3d_real["cobertura"] = cobertura_real
+        adicionar_pecas_divididas(
+            cobertura_real,
+            "COB",
+            "cobertura",
+            "Cobertura real em degraus (removível sem cola definitiva para acesso e manutenção do LED)",
+            usar_dovetail=True,
+        )
+
+    # 5. BASE TÉCNICA OCA (contorno real do prédio + aba elegante de 10 mm + canal oculto do fio LED)
+    pts_base_mm = [(x * fator_mm, y * fator_mm) for x, y in modelo_real.poligono_base_xy_m]
+    poly_terreo = Polygon(pts_base_mm)
+    if not poly_terreo.is_valid:
+        poly_terreo = poly_terreo.buffer(0)
+    if isinstance(poly_terreo, MultiPolygon):
+        poly_terreo = max(poly_terreo.geoms, key=lambda g: g.area)
+
+    poly_base = poly_terreo.buffer(10.0, join_style=2)
+    if isinstance(poly_base, MultiPolygon):
+        poly_base = max(poly_base.geoms, key=lambda g: g.area)
+
+    alt_base = cfg_maq.altura_base_tecnica_mm
+    esp_tampo = 3.2
+    solido_base = poligono_shapely_para_manifold(poly_base, -alt_base, alt_base)
+    cavidade_2d = poly_base.buffer(-6.0, join_style=2)
+    if not cavidade_2d.is_empty:
+        solido_base = solido_base - poligono_shapely_para_manifold(cavidade_2d, -alt_base - 0.5, (alt_base - esp_tampo) + 0.5)
+
+    minx, miny, maxx, maxy = poly_base.bounds
+    cx = (minx + maxx) / 2.0
+    canal = mf.Manifold.cube(
+        [cfg_maq.canal_fio_led_largura_mm, (maxy - miny) * 0.6, cfg_maq.canal_fio_led_altura_mm + 0.5],
+        center=False,
+    ).translate([cx - cfg_maq.canal_fio_led_largura_mm / 2.0, (miny + maxy) / 2.0, -alt_base - 0.5])
+    solido_base = solido_base - canal
+
+    centro_led = polylabel(poly_terreo, tolerance=1.0)
+    furo_fio = mf.Manifold.cylinder(
+        height=alt_base + 2.0, radius_low=6.0, circular_segments=24, center=False
+    ).translate([float(centro_led.x), float(centro_led.y), -alt_base - 1.0])
+    solido_base = solido_base - furo_fio
+
+    montagem_3d_real["base"] = solido_base
+    adicionar_pecas_divididas(
+        solido_base,
+        "BASE",
+        "base",
+        "Base técnica oca de exposição (aba elegante + túnel oculto p/ cabo do LED)",
+        usar_dovetail=True,
+    )
+
+    # 6. TORRE CENTRAL DE LED (enrola fita LED em espiral iluminando todas as janelas e claraboias!)
+    alt_interna_mm = max(25.0, (lz_m * fator_mm) * 0.72)
+    torres = construir_torre_led(alt_interna_mm, cfg_maq)
+    todas_pecas.extend(torres)
+    if torres:
+        # Posiciona a torre virtualmente no centro do prédio para a vista explodida
+        b_t = torres[0].solido_base.bounding_box()
+        tx = float(centro_led.x) - (b_t[3] - b_t[0]) / 2.0
+        ty = float(centro_led.y) - (b_t[4] - b_t[1]) / 2.0
+        montagem_3d_real["torre_led"] = torres[0].solido_base.translate([tx, ty, 0.0])
+
+    dim_cm = (
+        round((lx_m * fator_mm) / 10.0, 1),
+        round((ly_m * fator_mm) / 10.0, 1),
+        round((lz_m * fator_mm) / 10.0, 1),
+    )
+
+    return ProjetoMaquetePronto(
+        nome_projeto=Path(modelo_real.arquivo_origem).stem,
+        escala_denominador=round(escala_denominador, 2),
+        usar_ams_esquadrias=usar_ams_esquadrias,
+        dimensoes_maquete_cm=dim_cm,
+        pecas=todas_pecas,
+        cortes_acetato=cortes_acetato,
+        montagem_3d_real=montagem_3d_real,
+        janelas_3d_mm=janelas_3d_mm,
+    )
+
+
+# Explicação simples da função acima:
+# É o novo engenheiro v2.0: pega a geometria 3D verdadeira do IFC (paredes
+# externas, platibandas em degrau, marquises, claraboias e cobertura), garante
+# espessura mínima imprimível de 2 mm, deixa o miolo 100% oco para o LED e divide
+# tudo com encaixes rabo-de-andorinha para caber perfeito na Bambu Lab A1!

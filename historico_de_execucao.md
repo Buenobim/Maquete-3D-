@@ -98,3 +98,23 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * Criada `gerar_apresentacao_comercial_html`, gerando `APRESENTACAO_CLIENTE.html` com design de estúdio arquitetônico, **capa fotorrealista de estúdio com LED**, zoom em tela cheia em todas as imagens, opções comerciais de acabamento e botão **"Salvar em PDF / Imprimir"** — tudo embutido em um único arquivo `.html` (Base64) fácil de enviar no WhatsApp ou apresentar na reunião.
 3. **Testes automatizados (`testes/test_engenharia_e_divisor.py`):**
    * Estendida a suíte para validar automaticamente a geração da vista explodida, do catálogo visual de peças e da apresentação HTML auto-contida.
+
+---
+
+## 29/11/2026 — Evolução v2.0 (Geometria 3D Real do IFC + Apresentação 100% Fiel ao Prédio Real)
+
+### Por que evoluímos (aprovado pelo usuário)
+* O usuário enviou um print real do edifício do IFC e apontou corretamente que a capa v1 (gerada por IA só por texto) não correspondia ao prédio e que a geometria v1 (caixas 2D simplificadas) havia omitido marquises salientes, degraus das platibandas/ACM, claraboias e bloco de barrilete/caixa d'água.
+* Com permissão do usuário, o `ARQUITETURA.md` foi atualizado para a **Versão 2.0**.
+
+### O que foi feito
+1. **Extrator 3D Real (`extrair_modelo_3d_real` em `src/extrator_envoltoria.py`):**
+   * Preserva **100% da geometria 3D real externa do IFC**: paredes externas com todas as aberturas reais nos 2 pavimentos, degraus reais das platibandas e faixas de ACM, bloco do barrilete/caixa d'água, **marquises salientes separadas**, **claraboias de telhado** e **cobertura real em degraus**.
+   * Descarta camadas cosméticas (pinturas, rebocos, cerâmicas), cercas/gradis, muros soltos de divisa, rampas de calçada e todo o miolo interno.
+2. **Engenharia 3D Real v2 (`gerar_pecas_maquete_3d_real` em `src/engenharia_maquete.py`):**
+   * Engrossamento automático na menor dimensão (`>= 1,8–2,0 mm`) para garantir imprimibilidade no bico `0,4 mm` sem perder nenhum detalhe nem vãos de janela.
+   * Separação em módulos `<= 240 × 240 mm` com encaixes rabo-de-andorinha (`±0,20 mm`), marquises e claraboias separadas sem suportes, cobertura removível, base técnica oca com passagem escondida de fio e torre central de LED.
+3. **Visualizador 3D Real Sombreado (`src/visualizador.py`) + Capa Fiel:**
+   * Renderizador isométrico real com iluminação de estúdio e ordenação real por triângulo (`preview_3d_montada.png` Dia Branco Arquitetônico vs. Noite com LED quente nas janelas e claraboias; `preview_vista_explodida.png` real em 5 camadas; `preview_catalogo_pecas.png` com render 3D de todas as peças reais).
+   * Capa fotorrealista de estúdio (`capa_conceito_estudio.png`) gerada diretamente a partir do print real do prédio em acabamento **Branco Arquitetônico + Esquadrias Escuras + LED Quente**.
+   * Apresentação comercial `APRESENTACAO_CLIENTE.html` atualizada (100% fiel ao prédio real!).
