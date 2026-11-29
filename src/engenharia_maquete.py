@@ -40,6 +40,8 @@ from pathlib import Path
 
 import manifold3d as mf
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 from shapely.algorithms.polylabel import polylabel
 from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.ops import unary_union
@@ -786,20 +788,16 @@ def _garantir_espessura_minima_verts(verts_mm: np.ndarray, espessura_min_mm: flo
 # sem mover o centro da peça nem apagar os furos das janelas!
 
 
-def _extrudar_laje_por_topo_2d(malha: trimesh.Trimesh, espessura_min_mm: float = 2.0) -> mf.Manifold | None:
+def _extrair_poligono_topo_2d(malha: trimesh.Trimesh):
     """
-    Fallback exato (sem convex_hull!) para lajes e telhados em formato de L, U ou
-    com buracos de claraboia: projeta os triângulos voltados para cima em 2D,
-    preserva o recorte exato e extruda de z_min até z_max!
+    Lê os triângulos horizontais voltados para cima de uma laje ou telhado e
+    devolve o contorno 2D exato (Shapely Polygon/MultiPolygon), preservando
+    formatos em L, U, chanfros e ângulos rotacionados sem nunca usar caixa reta!
     """
     try:
         verts = np.asarray(malha.vertices, dtype=np.float64)
         faces = np.asarray(malha.faces, dtype=np.int32)
         normais = np.asarray(malha.face_normals, dtype=np.float64)
-        z_min = float(verts[:, 2].min())
-        z_max = float(verts[:, 2].max())
-        altura = max(z_max - z_min, espessura_min_mm)
-
         mask_topo = np.abs(normais[:, 2]) > 0.65
         if not np.any(mask_topo):
             return None
@@ -814,7 +812,30 @@ def _extrudar_laje_por_topo_2d(malha: trimesh.Trimesh, espessura_min_mm: float =
             return None
 
         uniao = unary_union(polys).buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
-        if uniao.is_empty:
+        return None if uniao.is_empty else uniao
+    except Exception:
+        return None
+
+
+# Explicação simples da função acima:
+# Olha uma laje de cima e tira o "molde" exato dela em 2D (mesmo quando o prédio
+# é torto/inclinado ou em formato de L), para podermos vazar só o miolo sem nunca
+# cortar a borda visível da fachada!
+
+
+def _extrudar_laje_por_topo_2d(malha: trimesh.Trimesh, espessura_min_mm: float = 2.0) -> mf.Manifold | None:
+    """
+    Fallback exato (sem convex_hull!) para lajes e telhados em formato de L, U ou
+    com buracos de claraboia: projeta os triângulos voltados para cima em 2D,
+    preserva o recorte exato e extruda de z_min até z_max!
+    """
+    try:
+        verts = np.asarray(malha.vertices, dtype=np.float64)
+        z_min = float(verts[:, 2].min())
+        z_max = float(verts[:, 2].max())
+        altura = max(z_max - z_min, espessura_min_mm)
+        uniao = _extrair_poligono_topo_2d(malha)
+        if uniao is None:
             return None
         return poligono_shapely_para_manifold(uniao, z_min, altura)
     except Exception:
@@ -825,6 +846,35 @@ def _extrudar_laje_por_topo_2d(malha: trimesh.Trimesh, espessura_min_mm: float =
 # Quando um telhado ou laje em formato de "L" vem com defeitinho do Revit, esta
 # função lê o contorno verdadeiro de cima dele e reconstrói uma laje 100% fiel
 # sem nunca deformar o formato em L!
+
+
+def _separar_componentes_malha(verts: np.ndarray, faces: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
+    """
+    Separa uma malha 3D composta (como uma grade com 30 barras ou uma porta dupla
+    com batente, folhas e quadradinhos) em suas pecinhas individuais conectadas
+    usando SciPy (super rápido e sem depender do pacote networkx!).
+    """
+    if len(faces) == 0 or len(verts) < 3:
+        return []
+    n_v = len(verts)
+    e0 = np.concatenate([faces[:, 0], faces[:, 1], faces[:, 2]])
+    e1 = np.concatenate([faces[:, 1], faces[:, 2], faces[:, 0]])
+    adj = csr_matrix((np.ones(len(e0), dtype=np.int8), (e0, e1)), shape=(n_v, n_v))
+    n_comp, labels = connected_components(adj, directed=False)
+    face_labels = labels[faces[:, 0]]
+    componentes: list[tuple[np.ndarray, np.ndarray]] = []
+    for cid in range(n_comp):
+        f_sub = faces[face_labels == cid]
+        if len(f_sub) < 4:
+            continue
+        uniq, inv = np.unique(f_sub, return_inverse=True)
+        componentes.append((verts[uniq].copy(), inv.reshape(-1, 3).astype(np.int32)))
+    return componentes
+
+
+# Explicação simples da função acima:
+# Desmonta uma grade, janela ou porta em cada barrinha/moldura solta que a compõe,
+# para engrossarmos cada barrinha individualmente até ficar imprimível sem tampar os vãos!
 
 
 def _converter_grade_para_manifold(
@@ -838,13 +888,10 @@ def _converter_grade_para_manifold(
     no mínimo 1,15 mm (cerca de 3 linhas do bico de 0,4 mm) sem fundir os vãos!
     """
     try:
-        malha_completa = trimesh.Trimesh(vertices=verts_mm, faces=faces, process=True)
-        componentes = malha_completa.split(only_watertight=False)
+        componentes = _separar_componentes_malha(verts_mm, faces)
         barras_mf: list[mf.Manifold] = []
 
-        for comp in componentes:
-            v = np.asarray(comp.vertices, dtype=np.float64)
-            f = np.asarray(comp.faces, dtype=np.int32)
+        for v, f in componentes:
             if len(v) < 4 or len(f) < 4:
                 continue
             v_eng = _garantir_espessura_minima_verts(v, espessura_barra_mm)
@@ -863,6 +910,46 @@ def _converter_grade_para_manifold(
 # Pega cada barrinha e poste do guarda-corpo do terraço, dá uma grossura mínima
 # de 1,15 mm para não quebrar na hora de tirar da mesa da Bambu A1 e une tudo em
 # uma grade fiel e 100% fechada!
+
+
+def _converter_esquadria_para_manifold(
+    verts_mm: np.ndarray,
+    faces: np.ndarray,
+    espessura_min_mm: float = 0.90,
+) -> mf.Manifold | None:
+    """
+    Converte a parte opaca real de uma janela (IfcWindow) ou porta (IfcDoor) do
+    IFC — batentes, molduras, quadradinhos/pinázios e folhas de porta — em um
+    sólido 3D 100% fechado e imprimível na Bambu A1 (descartando micro-parafusos
+    menores que 1,2 mm e engrossando perfis finos para >= 0,90 mm!).
+    """
+    try:
+        componentes = _separar_componentes_malha(verts_mm, faces)
+        pecas_mf: list[mf.Manifold] = []
+
+        for v, f in componentes:
+            if len(v) < 4 or len(f) < 4:
+                continue
+            ext = v.max(axis=0) - v.min(axis=0)
+            # Descarta micro-ferragens/parafusos invisíveis (< 1,2 mm na maior dimensão)
+            if float(ext.max()) < 1.2:
+                continue
+            v_eng = _garantir_espessura_minima_verts(v, espessura_min_mm)
+            sol = _malha_para_manifold_seguro(v_eng, f, espessura_min_mm=espessura_min_mm, eh_laje_horizontal=False)
+            if sol is not None and not sol.is_empty():
+                pecas_mf.append(sol)
+
+        if not pecas_mf:
+            return None
+        return mf.Manifold.batch_boolean(pecas_mf, mf.OpType.Add) if len(pecas_mf) > 1 else pecas_mf[0]
+    except Exception:
+        return None
+
+
+# Explicação simples da função acima:
+# Transforma cada janela real (com sua moldura e quadradinhos) e cada porta real
+# (com batente, folhas duplas e relevos) do IFC em uma peça 3D sólida de verdade,
+# pronta para imprimir no detalhe e encaixar no vão da parede!
 
 
 def _malha_para_manifold_seguro(
@@ -1000,11 +1087,21 @@ def gerar_pecas_maquete_3d_real(
     fator_mm = 1000.0 / escala_denominador
     limite_peca_mm = min(cfg_a1.area_segura_x_mm, cfg_a1.area_segura_y_mm) - 12.0
 
+    # Constrói o polígono do térreo logo no início para vazar pisos intermediários só dentro do miolo coberto!
+    pts_base_mm = [(x * fator_mm, y * fator_mm) for x, y in modelo_real.poligono_base_xy_m]
+    poly_terreo = Polygon(pts_base_mm)
+    if not poly_terreo.is_valid:
+        poly_terreo = poly_terreo.buffer(0)
+    if isinstance(poly_terreo, MultiPolygon):
+        poly_terreo = max(poly_terreo.geoms, key=lambda g: g.area)
+
     solidos_paredes: list[mf.Manifold] = []
+    solidos_pisos: list[mf.Manifold] = []
     solidos_marquises: list[mf.Manifold] = []
     solidos_coberturas: list[mf.Manifold] = []
     solidos_claraboias: list[mf.Manifold] = []
     solidos_grades: list[mf.Manifold] = []
+    solidos_esquadrias_itens: list[tuple[str, str, mf.Manifold]] = []
     janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = []
     cortes_acetato: list[CorteAcetato] = []
 
@@ -1020,7 +1117,7 @@ def gerar_pecas_maquete_3d_real(
             if larg_h >= 2.2 and alt_v >= 2.2:
                 # Guarda a própria malha 3D real do vidro/janela (funciona perfeito mesmo em fachadas inclinadas ou curvas!)
                 janelas_3d_mm.append((verts_mm.copy(), elem.faces.copy()))
-                tipo_ab = "porta" if "PORTA" in elem.nome_ifc.upper() else "janela"
+                tipo_ab = "porta" if any(k in elem.nome_ifc.upper() for k in ("PORTA", "DOOR")) else "janela"
                 cortes_acetato.append(
                     CorteAcetato(
                         codigo_peca="CASCA-EXT",
@@ -1033,6 +1130,13 @@ def gerar_pecas_maquete_3d_real(
                 )
             continue
 
+        if elem.papel in ("moldura_esquadria", "moldura_porta", "moldura_janela"):
+            sol_esq = _converter_esquadria_para_manifold(verts_mm, elem.faces, espessura_min_mm=0.90)
+            if sol_esq is not None and not sol_esq.is_empty():
+                eh_porta = (elem.papel == "moldura_porta") or any(k in elem.nome_ifc.upper() for k in ("PORTA", "DOOR"))
+                solidos_esquadrias_itens.append(("PORTA" if eh_porta else "JAN", elem.nome_ifc, sol_esq))
+            continue
+
         if elem.papel == "grade":
             sol_g = _converter_grade_para_manifold(verts_mm, elem.faces, espessura_barra_mm=1.15)
             if sol_g is not None and not sol_g.is_empty():
@@ -1040,7 +1144,14 @@ def gerar_pecas_maquete_3d_real(
             continue
 
         eh_laje = elem.papel in ("cobertura", "marquise", "laje_pavimento")
-        esp_min = 2.0 if elem.papel in ("parede_externa", "cobertura", "laje_pavimento") else 1.8
+        eh_montante = any(k in elem.nome_ifc.upper() for k in ("MULLION", "MONTANTE", "PERFIL"))
+        if eh_montante:
+            esp_min = 1.25
+        elif elem.papel in ("parede_externa", "cobertura", "laje_pavimento"):
+            esp_min = 2.0
+        else:
+            esp_min = 1.8
+
         sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min, eh_laje_horizontal=eh_laje)
         if sol is None:
             continue
@@ -1048,17 +1159,23 @@ def gerar_pecas_maquete_3d_real(
         if elem.papel == "parede_externa":
             solidos_paredes.append(sol)
         elif elem.papel == "laje_pavimento":
-            # Vaza um grande miolo central na laje estritamente interna para a luz da Torre de LED subir entre os andares!
+            # Vaza o miolo usando o CONTORNO 2D EXATO da própria laje (nunca caixa reta!),
+            # preservando 100% da borda de fachada e do forro de garagens/pilotis abertos!
+            m_laje = trimesh.Trimesh(vertices=verts_mm, faces=elem.faces, process=True)
+            poly_laje = _extrair_poligono_topo_2d(m_laje)
             b_laje = sol.bounding_box()
-            lx_l, ly_l = b_laje[3] - b_laje[0], b_laje[4] - b_laje[1]
-            if lx_l > 50.0 and ly_l > 50.0:
-                margem_anel = 16.0
-                miolo_led = mf.Manifold.cube(
-                    [lx_l - 2 * margem_anel, ly_l - 2 * margem_anel, (b_laje[5] - b_laje[2]) + 4.0],
-                    center=False,
-                ).translate([b_laje[0] + margem_anel, b_laje[1] + margem_anel, b_laje[2] - 2.0])
-                sol = sol - miolo_led
-            solidos_paredes.append(sol)
+            if poly_laje is not None and not poly_laje.is_empty:
+                miolo_2d = poly_laje.buffer(-15.0, join_style=2)
+                miolo_terreo = poly_terreo.buffer(-12.0, join_style=2)
+                if not miolo_2d.is_empty and not miolo_terreo.is_empty:
+                    miolo_seguro = miolo_2d.intersection(miolo_terreo)
+                    if not miolo_seguro.is_empty and miolo_seguro.area >= 400.0:
+                        furo_led = poligono_shapely_para_manifold(
+                            miolo_seguro, float(b_laje[2]) - 2.0, float(b_laje[5] - b_laje[2]) + 4.0
+                        )
+                        if not furo_led.is_empty():
+                            sol = sol - furo_led
+            solidos_pisos.append(sol)
         elif elem.papel == "marquise":
             solidos_marquises.append(sol)
         elif elem.papel == "cobertura":
@@ -1110,10 +1227,11 @@ def gerar_pecas_maquete_3d_real(
     # ETAPA CRÍTICA DE IMPRESSÃO 3D: ZERO SOBREPOSIÇÃO ENTRE PEÇAS!
     # Hierarquia física real (para encaixar sem bater plástico com plástico):
     #   1) BASE manda embaixo;
-    #   2) COBERTURA / LAJES (COB) mandam sobre CASCA -> lajes se sobressaem
-    #      inteiras e lisas, e pilares/paredes são cortados rente abaixo/acima!
-    #   3) CASCA + COB mandam sobre MARQUISES, GRADES e CLARABOIAS!
-    #   4) TORRE-LED para antes da cobertura superior (zero invasão).
+    #   2) COBERTURA (COB) + PISOS INTERMEDIÁRIOS (PISO) mandam sobre CASCA ->
+    #      lajes se sobressaem inteiras e lisas, e pilares/paredes/montantes
+    #      são cortados rente abaixo e acima de cada laje!
+    #   3) CASCA + COB + PISO mandam sobre ESQUADRIAS/PORTAS, MARQUISES, GRADES e CLARABOIAS!
+    #   4) TORRE-LED para antes das lajes e da cobertura (zero invasão).
     # ==========================================================================
 
     def _expandir_3d_sutil(sol: mf.Manifold, folga: float = 0.12) -> mf.Manifold:
@@ -1131,19 +1249,16 @@ def gerar_pecas_maquete_3d_real(
 
     # A) Constrói os sólidos-mestres na posição montada real ANTES de fatiar
     casca_real = mf.Manifold.batch_boolean(solidos_paredes, mf.OpType.Add) if solidos_paredes else mf.Manifold()
-    cobertura_real = mf.Manifold.batch_boolean(solidos_coberturas, mf.OpType.Add) if solidos_coberturas else mf.Manifold()
+    pisos_agrupados = _agrupar_solidos_proximos(solidos_pisos, margem_mm=2.5)
+    pisos_real = mf.Manifold.batch_boolean(pisos_agrupados, mf.OpType.Add) if pisos_agrupados else mf.Manifold()
+    # Agrupa coberturas/terraços por nível conectado (cada degrau de telhado vira uma peça plana sem flutuar!)
+    coberturas_agrupadas = _agrupar_solidos_proximos(solidos_coberturas, margem_mm=3.0)
+    cobertura_real = mf.Manifold.batch_boolean(coberturas_agrupadas, mf.OpType.Add) if coberturas_agrupadas else mf.Manifold()
     grades_real = mf.Manifold.batch_boolean(solidos_grades, mf.OpType.Add) if solidos_grades else mf.Manifold()
     marquises_agrupadas = _agrupar_solidos_proximos(solidos_marquises, margem_mm=2.5)
     claraboias_agrupadas = _agrupar_solidos_proximos(solidos_claraboias, margem_mm=3.0)
 
     # B) Constrói a BASE TÉCNICA OCA na posição montada real (Z <= 0)
-    pts_base_mm = [(x * fator_mm, y * fator_mm) for x, y in modelo_real.poligono_base_xy_m]
-    poly_terreo = Polygon(pts_base_mm)
-    if not poly_terreo.is_valid:
-        poly_terreo = poly_terreo.buffer(0)
-    if isinstance(poly_terreo, MultiPolygon):
-        poly_terreo = max(poly_terreo.geoms, key=lambda g: g.area)
-
     poly_base = poly_terreo.buffer(10.0, join_style=2)
     if isinstance(poly_base, MultiPolygon):
         poly_base = max(poly_base.geoms, key=lambda g: g.area)
@@ -1169,54 +1284,141 @@ def gerar_pecas_maquete_3d_real(
     ).translate([float(centro_led.x), float(centro_led.y), -alt_base - 1.0])
     solido_base = solido_base - furo_fio
 
-    # C) APLICA CORTES BOOLEANOS DE ZERO-SOBREPOSIÇÃO (COM FOLGA REAL DE 0,12 mm PARA ENCAIXAR NA IMPRESSÃO!)
-    # 1. A BASE apara qualquer sobra inferior da CASCA
-    if not casca_real.is_empty() and not solido_base.is_empty():
-        casca_real = casca_real - _expandir_3d_sutil(solido_base, 0.10)
-
-    # 2. A COBERTURA / LAJES (COB) se sobressaem e APARAM pilares e paredes da CASCA!
-    if not casca_real.is_empty() and not cobertura_real.is_empty():
-        casca_real = casca_real - _expandir_3d_sutil(cobertura_real, 0.12)
-
-    # 3. CASCA + COBERTURA aparam as GRADES (pousam rente no terraço sem invadir a laje!)
-    if not grades_real.is_empty():
-        if not cobertura_real.is_empty():
-            grades_real = grades_real - _expandir_3d_sutil(cobertura_real, 0.10)
+    # C) APLICA CORTES BOOLEANOS DE ZERO-SOBREPOSIÇÃO (COM FOLGA REAL DE 0,10–0,12 mm PARA ENCAIXAR!)
+    # 1. A BASE apara qualquer sobra inferior da CASCA e de PISOS
+    base_exp = _expandir_3d_sutil(solido_base, 0.10) if not solido_base.is_empty() else mf.Manifold()
+    if not base_exp.is_empty():
         if not casca_real.is_empty():
-            grades_real = grades_real - _expandir_3d_sutil(casca_real, 0.10)
+            casca_real = casca_real - base_exp
+        pisos_agrupados = [p - base_exp for p in pisos_agrupados if not (p - base_exp).is_empty()]
 
-    # 4. CASCA + COBERTURA aparam cada MARQUISE e cada CLARABOIA
+    # 2. A COBERTURA (COB) apara eventual toque em PISOS, e COB + PISO aparam pilares/paredes da CASCA!
+    if not cobertura_real.is_empty():
+        cob_exp = _expandir_3d_sutil(cobertura_real, 0.12)
+        pisos_agrupados = [p - cob_exp for p in pisos_agrupados if not (p - cob_exp).is_empty()]
+        if not casca_real.is_empty():
+            casca_real = casca_real - cob_exp
+    else:
+        cob_exp = mf.Manifold()
+
+    pisos_real = mf.Manifold.batch_boolean(pisos_agrupados, mf.OpType.Add) if pisos_agrupados else mf.Manifold()
+    if not pisos_real.is_empty():
+        piso_exp = _expandir_3d_sutil(pisos_real, 0.12)
+        if not casca_real.is_empty():
+            casca_real = casca_real - piso_exp
+    else:
+        piso_exp = mf.Manifold()
+
+    casca_exp = _expandir_3d_sutil(casca_real, 0.10) if not casca_real.is_empty() else mf.Manifold()
+
+    # 3. CASCA + COBERTURA + PISOS + BASE aparam TODAS AS PORTAS e JANELAS 3D em uma única passada ultrarrápida!
+    esquadrias_limpas: list[tuple[str, str, mf.Manifold]] = []
+    if solidos_esquadrias_itens:
+        esquadrias_todas = (
+            mf.Manifold.batch_boolean([it[2] for it in solidos_esquadrias_itens], mf.OpType.Add)
+            if len(solidos_esquadrias_itens) > 1
+            else solidos_esquadrias_itens[0][2]
+        )
+        if not casca_exp.is_empty():
+            esquadrias_todas = esquadrias_todas - casca_exp
+        if not cob_exp.is_empty():
+            esquadrias_todas = esquadrias_todas - cob_exp
+        if not piso_exp.is_empty():
+            esquadrias_todas = esquadrias_todas - piso_exp
+        if not base_exp.is_empty():
+            esquadrias_todas = esquadrias_todas - base_exp
+
+        # Recorta cada porta/janela individual da malha limpa (instantâneo via interseção com sua caixa 3D!)
+        if not esquadrias_todas.is_empty():
+            # Evita dupla contagem caso duas esquadrias encostem: subtrai o que já foi extraído
+            resto_esq = esquadrias_todas
+            for tipo_e, nome_e, sol_e in solidos_esquadrias_itens:
+                be = sol_e.bounding_box()
+                caixa = mf.Manifold.cube(
+                    [(be[3] - be[0]) + 0.4, (be[4] - be[1]) + 0.4, (be[5] - be[2]) + 0.4],
+                    center=False,
+                ).translate([be[0] - 0.2, be[1] - 0.2, be[2] - 0.2])
+                e_limpa = resto_esq ^ caixa
+                if not e_limpa.is_empty() and e_limpa.volume() >= 15.0:
+                    esquadrias_limpas.append((tipo_e, nome_e, e_limpa))
+                    resto_esq = resto_esq - caixa
+
+    # 4. CASCA + COBERTURA + PISOS aparam as GRADES (pousam rente no terraço sem invadir a laje!)
+    if not grades_real.is_empty():
+        if not cob_exp.is_empty():
+            grades_real = grades_real - cob_exp
+        if not piso_exp.is_empty():
+            grades_real = grades_real - piso_exp
+        if not casca_exp.is_empty():
+            grades_real = grades_real - casca_exp
+
+    # 5. CASCA + COBERTURA + PISOS aparam cada MARQUISE e cada CLARABOIA
     marquises_limpas = []
     for marq in marquises_agrupadas:
         m_limpa = marq
-        if not casca_real.is_empty():
-            m_limpa = m_limpa - _expandir_3d_sutil(casca_real, 0.10)
-        if not cobertura_real.is_empty():
-            m_limpa = m_limpa - _expandir_3d_sutil(cobertura_real, 0.10)
+        if not casca_exp.is_empty():
+            m_limpa = m_limpa - casca_exp
+        if not cob_exp.is_empty():
+            m_limpa = m_limpa - cob_exp
+        if not piso_exp.is_empty():
+            m_limpa = m_limpa - piso_exp
         if not m_limpa.is_empty() and m_limpa.volume() >= 25.0:
             marquises_limpas.append(m_limpa)
 
     claraboias_limpas = []
     for clara in claraboias_agrupadas:
         c_limpa = clara
-        if not cobertura_real.is_empty():
-            c_limpa = c_limpa - _expandir_3d_sutil(cobertura_real, 0.10)
-        if not casca_real.is_empty():
-            c_limpa = c_limpa - _expandir_3d_sutil(casca_real, 0.10)
+        if not cob_exp.is_empty():
+            c_limpa = c_limpa - cob_exp
+        if not casca_exp.is_empty():
+            c_limpa = c_limpa - casca_exp
         if not c_limpa.is_empty() and c_limpa.volume() >= 25.0:
             claraboias_limpas.append(c_limpa)
 
-    # D) Agora divide e registra todas as peças finais (já 100% livres de sobreposição!)
-    # 1. CASCA EXTERNA REAL (pilares e paredes cortados rente abaixo/acima das lajes!)
+    # D) Agora divide e registra todas as peças finais (já 100% livres de sobreposição e apoiadas na mesa!)
+    # 1. CASCA EXTERNA REAL (paredes + fachadas-cortina de TODOS os andares + pilares aparados rente às lajes!)
     if not casca_real.is_empty():
         montagem_3d_real["casca"] = casca_real
         adicionar_pecas_divididas(
             casca_real,
             "CASCA",
             "fachada",
-            "Módulo real da casca externa (pilares/paredes aparados rente às lajes — zero sobreposição)",
+            "Módulo real da casca externa (paredes + fachadas-cortina de todos os andares, zero sobreposição)",
             usar_dovetail=True,
         )
+
+    # 1B. PISOS INTERMEDIÁRIOS EXPOSTOS (cada nível de piso vira uma peça plana sem suporte!)
+    if pisos_agrupados:
+        montagem_3d_real["pisos"] = pisos_real
+        for idx_p, sol_p in enumerate(pisos_agrupados, start=1):
+            pref_p = f"PISO-{idx_p:02d}" if len(pisos_agrupados) > 1 else "PISO"
+            adicionar_pecas_divididas(
+                sol_p,
+                pref_p,
+                "piso",
+                f"Laje de piso intermediário #{idx_p} contínua na fachada (miolo vazado p/ LED — imprime plana!)",
+                usar_dovetail=True,
+            )
+
+    # 1C. PORTAS E ESQUADRIAS 3D INDIVIDUAIS (cada porta e janela apoia direto na mesa Z=0 sem flutuar!)
+    if esquadrias_limpas:
+        montagem_3d_real["esquadrias"] = (
+            mf.Manifold.batch_boolean([e[2] for e in esquadrias_limpas], mf.OpType.Add)
+            if len(esquadrias_limpas) > 1
+            else esquadrias_limpas[0][2]
+        )
+        cont_porta = 0
+        cont_jan = 0
+        for tipo_e, nome_e, sol_e in esquadrias_limpas:
+            if tipo_e == "PORTA":
+                cont_porta += 1
+                cod_e = f"PORTA-{cont_porta:02d}"
+                desc_e = f"Porta externa real #{cont_porta} ({nome_e[:32]}) — imprime apoiada na mesa e encaixa no vão"
+            else:
+                cont_jan += 1
+                cod_e = f"JAN-{cont_jan:02d}"
+                desc_e = f"Esquadria de janela externa #{cont_jan} ({nome_e[:32]}) — moldura + pinázios 3D reais"
+            adicionar_pecas_divididas(sol_e, cod_e, "esquadria", desc_e, usar_dovetail=False)
 
     # 2. MARQUISES SALIENTES SEPARADAS
     if marquises_limpas:
@@ -1242,16 +1444,20 @@ def gerar_pecas_maquete_3d_real(
                 usar_dovetail=False,
             )
 
-    # 4. COBERTURA REAL REMOVÍVEL + TERRAÇOS EXPOSTOS (100% contínua por cima, se sobressai aos pilares!)
-    if not cobertura_real.is_empty():
+    # 4. COBERTURA REAL REMOVÍVEL + TERRAÇOS EXPOSTOS (separados por nível: CADA laje imprime plana s/ suporte!)
+    if coberturas_agrupadas:
         montagem_3d_real["cobertura"] = cobertura_real
-        adicionar_pecas_divididas(
-            cobertura_real,
-            "COB",
-            "cobertura",
-            "Cobertura real em degraus / terraços (laje contínua sobressaindo aos pilares — removível)",
-            usar_dovetail=True,
-        )
+        # Ordena do terraço mais baixo até o telhado mais alto
+        cobs_ord = sorted(coberturas_agrupadas, key=lambda s: float(s.bounding_box()[2]))
+        for idx_cb, sol_cb in enumerate(cobs_ord, start=1):
+            pref_cb = f"COB-{idx_cb:02d}" if len(cobs_ord) > 1 else "COB"
+            adicionar_pecas_divididas(
+                sol_cb,
+                pref_cb,
+                "cobertura",
+                f"Laje de cobertura / terraço nível #{idx_cb} (contínua por cima, imprime plana e removível)",
+                usar_dovetail=True,
+            )
 
     # 4B. GRADES E GUARDA-CORPOS EXTERNOS (pousam rente no terraço sem invadir a laje!)
     if not grades_real.is_empty():
@@ -1274,7 +1480,7 @@ def gerar_pecas_maquete_3d_real(
         usar_dovetail=True,
     )
 
-    # 6. TORRE CENTRAL DE LED (recortada automaticamente se tocar alguma cobertura/casca — zero colisão!)
+    # 6. TORRE CENTRAL DE LED (recortada automaticamente se tocar cobertura, pisos ou casca — zero colisão!)
     alt_interna_mm = max(25.0, (lz_m * fator_mm) * 0.68)
     torres = construir_torre_led(alt_interna_mm, cfg_maq)
     if torres:
@@ -1288,6 +1494,8 @@ def gerar_pecas_maquete_3d_real(
             sol_t_pos = t.solido_base.translate([tx, ty, z_cursor])
             if not cobertura_real.is_empty():
                 sol_t_pos = sol_t_pos - _expandir_3d_sutil(cobertura_real, 0.2)
+            if not pisos_real.is_empty():
+                sol_t_pos = sol_t_pos - _expandir_3d_sutil(pisos_real, 0.2)
             if not casca_real.is_empty():
                 sol_t_pos = sol_t_pos - _expandir_3d_sutil(casca_real, 0.15)
             if not sol_t_pos.is_empty() and sol_t_pos.volume() >= 20.0:

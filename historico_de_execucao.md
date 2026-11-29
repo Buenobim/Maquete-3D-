@@ -182,3 +182,24 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * Inspirado no relatório de clipping/clearance do `sion-pet-idealizer` (`fit_avatar_mesh.py`), testa a interseção booleana 3D (`^`) entre **todos os pares de peças** na posição montada e reporta `colisoes_entre_pecas` e `volume_sobreposicao_mm3` no `resumo_maquete.json`.
 3. **Auditoria Visual de 4 Vistas (`gerar_auditoria_4_vistas` em `src/visualizador.py`):**
    * Inspirada no `compare_grids.py` do `sion-pet-idealizer`, gera automaticamente `preview_4_vistas_auditoria.png` (Frente, Trás, Esquerda, Direita) com o selo de aprovação de sobreposição `0,0 mm³`.
+
+---
+
+## 29/11/2026 — Fidelidade Arquitetônica Total ao IFC (`v2.4`): Todos os Andares, Pisos Intermediários, Esquadrias e Portas 3D Reais
+
+### O que foi evoluído após o comparativo lado a lado com o IFC feito pelo usuário
+1. **Contornos Externos por Pavimento Real (`_calcular_contornos_por_pavimento` em `src/extrator_envoltoria.py`):**
+   * Em vez de dividir o prédio em apenas 2 faixas fixas, o extrator agora lê os níveis reais (`IfcBuildingStorey`) de **cada andar separadamente** e mapeia toda `IfcCurtainWall` aos seus montantes (`IfcMember`) e vidros (`IfcPlate`).
+   * Resultado: **100% da pele de vidro e esquadrias do 3º andar recuado** (antes descartadas pelo contorno do 2º andar) passaram a ser extraídas com precisão cirúrgica!
+2. **Laje de Piso Intermediário Contínua e Vazada pelo Contorno Exato (`PISO`):**
+   * Corrigido o vazamento de lajes intermediárias: em vez de subtrair uma caixa reta (que cortava a borda de fachada em prédios inclinados ou em L), o miolo agora é vazado pelo **polígono 2D exato da própria laje** intersectado com o núcleo coberto do térreo (`_extrair_poligono_topo_2d`).
+   * Promovida a peça dedicada `PISO` (impressa plana sem suporte!) com hierarquia de **zero sobreposição (`0,0 mm³`)** sobre `CASCA`.
+3. **Portas e Esquadrias de Janelas 3D Reais (`PORTA-xx` e `JAN-xx`):**
+   * Identificação cirúrgica pela parede hospedeira real no IFC (`FillsVoids -> IfcOpeningElement -> IfcWall`), separando automaticamente pelos materiais do IFC o que é **opaco** (batente, moldura, pinázios/quadriculados, folha de porta dupla) do que é **vidro transparente** (acetato fosco + LED).
+   * Conversão de malha por componentes conectados em SciPy puro (`_separar_componentes_malha`, sem depender de `networkx`), com cada porta e janela apoiada direto em `Z = 0` na mesa da Bambu A1 (zero peças flutuando no ar!) e aparada em passagem única ultrarrápida com folga real de encaixe (`0,0 mm³` de colisão).
+4. **Coberturas Separadas por Nível (`COB-01`, `COB-02`, ...):**
+   * Cada degrau/nível de terraço ou telhado agora gera sua própria peça plana apoiada na mesa (`Z = 0`), eliminando a necessidade de suportes sob telhados elevados!
+5. **Validação Completa (`Wellness Center Sama 1:100` e `Madalosso 1:150` + `pytest`):**
+   * `Wellness Center Sama 1:100`: `20` peças (`CASCA-A/B`, `PISO-A/B`, `COB-01-A/B`, `COB-02`, `GRADE`, `PORTA-01..07`, `JAN-01..02`, `BASE-A/B`, `TORRE-LED-1`), `10` mesas Bambu A1, `426,7 g` PLA, `137` cortes de acetato, **0 peças inválidas**, **0 peças fora da mesa**, **`0,0 mm³` de sobreposição**.
+   * `Madalosso 1:150`: `40` peças (incluindo portas e janelas 3D reais, marquises, claraboias, coberturas por nível, base e LED), `11` mesas Bambu A1, `522,9 g` PLA, `77` cortes de acetato, **0 peças inválidas**, **0 peças fora da mesa**, **`0,0 mm³` de sobreposição**.
+   * **5/5 testes automatizados (`pytest`) passando.**

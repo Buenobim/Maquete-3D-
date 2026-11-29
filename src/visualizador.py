@@ -44,6 +44,8 @@ from src.montador_bambu import MesaBambu, manifold_para_trimesh
 
 CORES_CATEGORIA = {
     "fachada": ("#e2e8f0", "#1e3a8a", "Casca Externa / Fachada"),
+    "piso": ("#94a3b8", "#334155", "Laje de Piso Intermediário"),
+    "esquadria": ("#d6b38c", "#78350f", "Portas e Esquadrias 3D"),
     "marquise": ("#bae6fd", "#0369a1", "Marquise Saliente (s/ suporte)"),
     "grade": ("#cbd5e1", "#334155", "Grades / Guarda-Corpos"),
     "claraboia": ("#fef08a", "#a16207", "Claraboia de Telhado (LED)"),
@@ -729,7 +731,7 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     """
     mont = projeto.montagem_3d_real
     malhas_prontas: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for chave in ("base", "casca", "marquises", "cobertura", "claraboias", "grades"):
+    for chave in ("base", "casca", "pisos", "esquadrias", "marquises", "cobertura", "claraboias", "grades"):
         sol = mont.get(chave)
         if sol is not None and not sol.is_empty():
             m = manifold_para_trimesh(sol)
@@ -740,13 +742,17 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     fig, (ax_dia, ax_noite) = plt.subplots(1, 2, figsize=(17, 6.8), dpi=170)
     fig.patch.set_facecolor("#0b1120")
 
-    # MODO DIA — Branco Arquitetônico de Estúdio + Esquadrias & Grades Grafite Escuro
+    # MODO DIA — Branco Arquitetônico de Estúdio + Pisos, Portas, Esquadrias & Grades
     ax_dia.set_facecolor("#e8eef5")
     itens_dia = []
     if "base" in malhas_prontas:
         itens_dia.append((*malhas_prontas["base"], (0.86, 0.88, 0.91), 0.0))
     if "casca" in malhas_prontas:
         itens_dia.append((*malhas_prontas["casca"], (0.97, 0.97, 0.96), 0.0))
+    if "pisos" in malhas_prontas:
+        itens_dia.append((*malhas_prontas["pisos"], (0.72, 0.75, 0.80), 0.0))
+    if "esquadrias" in malhas_prontas:
+        itens_dia.append((*malhas_prontas["esquadrias"], (0.42, 0.34, 0.28), 0.04))
     if "marquises" in malhas_prontas:
         itens_dia.append((*malhas_prontas["marquises"], (1.0, 1.0, 1.0), 0.05))
     if "cobertura" in malhas_prontas:
@@ -766,8 +772,8 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     ax_dia.set_aspect("equal")
     ax_dia.set_xticks([])
     ax_dia.set_yticks([])
-    ax_dia.set_title("MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Esquadrias & Grades)",
-                     fontsize=10.2, fontweight="bold", color="#f8fafc", pad=10)
+    ax_dia.set_title("MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Portas, Esquadrias & Grades)",
+                     fontsize=10.0, fontweight="bold", color="#f8fafc", pad=10)
 
     # MODO NOITE — Maquete Real com Iluminação Interna em LED Quente (3000K)
     ax_noite.set_facecolor("#090f1d")
@@ -776,6 +782,10 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
         itens_noite.append((*malhas_prontas["base"], (0.24, 0.27, 0.34), 0.0))
     if "casca" in malhas_prontas:
         itens_noite.append((*malhas_prontas["casca"], (0.34, 0.37, 0.44), 0.0))
+    if "pisos" in malhas_prontas:
+        itens_noite.append((*malhas_prontas["pisos"], (0.22, 0.25, 0.32), 0.0))
+    if "esquadrias" in malhas_prontas:
+        itens_noite.append((*malhas_prontas["esquadrias"], (0.28, 0.24, 0.22), 0.02))
     if "marquises" in malhas_prontas:
         itens_noite.append((*malhas_prontas["marquises"], (0.42, 0.44, 0.50), 0.0))
     if "cobertura" in malhas_prontas:
@@ -945,6 +955,8 @@ def calcular_explosao_todas_pecas(projeto) -> list[dict]:
     dz_por_cat = {
         "base": -alt_ref * 0.72,
         "fachada": 0.0,
+        "esquadria": -alt_ref * 0.12,
+        "piso": alt_ref * 0.38,
         "led": alt_ref * 0.55,
         "marquise": alt_ref * 0.85,
         "cobertura": alt_ref * 1.25,
@@ -955,6 +967,8 @@ def calcular_explosao_todas_pecas(projeto) -> list[dict]:
     fator_xy_por_cat = {
         "base": 0.38,
         "fachada": 0.42,
+        "esquadria": 0.65,
+        "piso": 0.36,
         "led": 0.0,
         "marquise": 0.55,
         "cobertura": 0.36,
@@ -1028,6 +1042,8 @@ def exportar_3d_montado_e_explodido(projeto, pasta_saida: Path) -> dict:
 
     rgb_cat = {
         "fachada": [0.94, 0.95, 0.97],
+        "piso": [0.58, 0.63, 0.70],
+        "esquadria": [0.52, 0.38, 0.28],
         "marquise": [0.56, 0.84, 0.98],
         "grade": [0.36, 0.41, 0.49],
         "claraboia": [0.99, 0.88, 0.36],
@@ -1131,6 +1147,8 @@ def gerar_vista_explodida_total_png(projeto, caminho_png: Path) -> Path:
 
     rgb_cat = {
         "fachada": (0.91, 0.94, 0.98),
+        "piso": (0.58, 0.63, 0.70),
+        "esquadria": (0.55, 0.40, 0.30),
         "marquise": (0.56, 0.84, 0.98),
         "grade": (0.38, 0.43, 0.52),
         "claraboia": (0.99, 0.89, 0.38),
@@ -1229,6 +1247,8 @@ def gerar_auditoria_4_vistas(projeto, caminho_png: Path, volume_sobreposicao_mm3
     mapa_cores = [
         ("base", (0.94, 0.83, 0.48), 0.0),
         ("casca", (0.92, 0.94, 0.96), 0.0),
+        ("pisos", (0.56, 0.61, 0.69), 0.0),
+        ("esquadrias", (0.52, 0.37, 0.27), 0.04),
         ("marquises", (0.56, 0.84, 0.98), 0.0),
         ("cobertura", (0.76, 0.66, 0.95), 0.0),
         ("grades", (0.24, 0.28, 0.35), 0.05),

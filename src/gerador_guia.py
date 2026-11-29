@@ -376,7 +376,11 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
           }} else if (modoNoite) {{
             cor = [bp.corCat[0]*0.34, bp.corCat[1]*0.36, bp.corCat[2]*0.42];
           }} else if (modoBranco) {{
-            cor = bp.categoria === 'base' ? [0.87, 0.89, 0.92] : (bp.categoria === 'led' ? [0.98, 0.56, 0.24] : [0.97, 0.97, 0.96]);
+            if (bp.categoria === 'base') cor = [0.87, 0.89, 0.92];
+            else if (bp.categoria === 'led') cor = [0.98, 0.56, 0.24];
+            else if (bp.categoria === 'grade' || bp.categoria === 'esquadria') cor = [0.25, 0.28, 0.33];
+            else if (bp.categoria === 'piso') cor = [0.80, 0.83, 0.87];
+            else cor = [0.97, 0.97, 0.96];
           }}
           gl.uniform3f(locCol, cor[0], cor[1], cor[2]);
           gl.uniform1f(locEmi, emi);
