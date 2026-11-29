@@ -27,9 +27,14 @@ from pathlib import Path
 from src.config import PASTA_SAIDA, obter_configuracao_padrao
 from src.engenharia_maquete import gerar_pecas_maquete
 from src.extrator_envoltoria import extrair_envoltoria_ifc
-from src.gerador_guia import gerar_guia_montagem
+from src.gerador_guia import gerar_apresentacao_comercial_html, gerar_guia_montagem
 from src.montador_bambu import exportar_projeto_bambu
-from src.visualizador import gerar_preview_3d_montada, gerar_preview_mesas_a1
+from src.visualizador import (
+    gerar_catalogo_todas_pecas,
+    gerar_preview_3d_montada,
+    gerar_preview_mesas_a1,
+    gerar_vista_explodida_3d,
+)
 
 
 def executar_pipeline_completo(
@@ -66,10 +71,27 @@ def executar_pipeline_completo(
     # Etapa 3 (Fase 6): Valida malhas, organiza mesas da A1 e exporta .3mf + .stl
     resumo_exp = exportar_projeto_bambu(projeto, pasta_saida, cfg_a1)
 
-    # Etapa 4 (Fase 6): Gera imagens de pré-visualização e Guia de Montagem
+    # Etapa 4 (Fase 6): Gera imagens de pré-visualização, catálogo real, vista explodida, guia e apresentação comercial
     preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
     preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
+    preview_explodida = gerar_vista_explodida_3d(envoltoria, projeto.escala_denominador, pasta_saida / "preview_vista_explodida.png")
+    preview_catalogo = gerar_catalogo_todas_pecas(projeto.pecas, pasta_saida / "preview_catalogo_pecas.png")
     guia_md = gerar_guia_montagem(projeto, resumo_exp, pasta_saida / "GUIA_DE_MONTAGEM.md", cfg_maq)
+
+    capa_opcional = pasta_saida / "capa_conceito_estudio.png"
+    apresentacao_html = gerar_apresentacao_comercial_html(
+        projeto=projeto,
+        resumo_exportacao=resumo_exp,
+        imagens={
+            "capa_estudio": capa_opcional if capa_opcional.exists() else None,
+            "preview_3d_montada": preview_3d,
+            "preview_vista_explodida": preview_explodida,
+            "preview_catalogo_pecas": preview_catalogo,
+            "preview_envoltoria": preview_env,
+            "preview_mesas_a1": preview_mesas,
+        },
+        caminho_html=pasta_saida / "APRESENTACAO_CLIENTE.html",
+    )
 
     resumo_final = {
         "projeto": projeto.nome_projeto,
@@ -83,8 +105,11 @@ def executar_pipeline_completo(
         "pecas_invalidas": resumo_exp["pecas_invalidas"],
         "pecas_fora_limite": resumo_exp["pecas_fora_limite"],
         "arquivos": {
+            "apresentacao_cliente_html": str(apresentacao_html),
             "preview_envoltoria": str(preview_env),
             "preview_3d_montada": str(preview_3d),
+            "preview_vista_explodida": str(preview_explodida),
+            "preview_catalogo_pecas": str(preview_catalogo),
             "preview_mesas_a1": str(preview_mesas),
             "guia_montagem": str(guia_md),
             "pasta_3mf": resumo_exp["pasta_3mf"],

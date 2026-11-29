@@ -31,7 +31,9 @@ from src.extrator_envoltoria import (
     SegmentoFachada,
     VolumePavimento,
 )
+from src.gerador_guia import gerar_apresentacao_comercial_html
 from src.montador_bambu import exportar_projeto_bambu, manifold_para_trimesh
+from src.visualizador import gerar_catalogo_todas_pecas, gerar_vista_explodida_3d
 
 
 def test_corte_inteligente_desvia_de_janelas():
@@ -122,6 +124,18 @@ def test_simulacao_predio_8_andares_80cm_altura(tmp_path: Path):
         assert mesa.arquivo_3mf.exists()
         with zipfile.ZipFile(mesa.arquivo_3mf, "r") as zf:
             assert "3D/3dmodel.model" in zf.namelist()
+
+    # Valida também a geração da vista explodida, catálogo de peças e apresentação comercial HTML
+    img_exp = gerar_vista_explodida_3d(env, projeto.escala_denominador, tmp_path / "explodida.png")
+    img_cat = gerar_catalogo_todas_pecas(projeto.pecas, tmp_path / "catalogo.png")
+    html_out = gerar_apresentacao_comercial_html(
+        projeto,
+        resumo,
+        {"preview_vista_explodida": img_exp, "preview_catalogo_pecas": img_cat},
+        tmp_path / "apresentacao.html",
+    )
+    assert img_exp.exists() and img_cat.exists() and html_out.exists()
+    assert "data:image/png;base64," in html_out.read_text(encoding="utf-8")
 
 
 # Explicação simples da função acima:

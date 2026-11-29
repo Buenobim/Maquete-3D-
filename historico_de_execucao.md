@@ -84,3 +84,17 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
 ### Próximo passo planejado (Fase 7)
 * Aguardar o usuário abrir um dos `.3mf` no Bambu Studio e imprimir a peça-teste de calibração (`saida/calibracao/calibrador_completo_bambu_a1.stl`) para confirmar a folga ideal no filamento dele.
 * Quando o usuário receber o IFC (e renders) do prédio de 8 andares, rodar o pipeline real e adicionar refinamentos visuais específicos (como sacadas/guarda-corpos/brises salientes do prédio).
+
+---
+
+## 29/11/2026 — Apresentação Comercial Interativa + Catálogo Real das 52 Peças + Vista Explodida
+
+### O que foi feito
+1. **Visualizações profissionais de apresentação (`src/visualizador.py`):**
+   * **Render 3D Dia vs. Noite (`preview_3d_montada.png`):** comparativo lado a lado usando a geometria real do IFC (acabamento arquitetônico de dia vs. efeito noturno com LED quente iluminando as 53 janelas com acetato fosco).
+   * **Vista Explodida em 5 camadas (`preview_vista_explodida.png`):** mostra de forma didática para o cliente a engenharia interna do Sistema Híbrido (Base Técnica Oca → Fachadas Térreo com Acetato → Anel Estrutural + Torre de LED → Pavimento Superior → Tampa Removível).
+   * **Catálogo Visual Real de Todas as Peças (`preview_catalogo_pecas.png`):** renderiza a geometria 3D real vista de cima de **todas as 52 peças** do projeto (exibindo janelas vazadas, pinos de encaixe, dentes rabo-de-andorinha e esquadrias AMS em destaque escuro).
+2. **Apresentação Comercial Auto-Contida para o Cliente (`src/gerador_guia.py`):**
+   * Criada `gerar_apresentacao_comercial_html`, gerando `APRESENTACAO_CLIENTE.html` com design de estúdio arquitetônico, **capa fotorrealista de estúdio com LED**, zoom em tela cheia em todas as imagens, opções comerciais de acabamento e botão **"Salvar em PDF / Imprimir"** — tudo embutido em um único arquivo `.html` (Base64) fácil de enviar no WhatsApp ou apresentar na reunião.
+3. **Testes automatizados (`testes/test_engenharia_e_divisor.py`):**
+   * Estendida a suíte para validar automaticamente a geração da vista explodida, do catálogo visual de peças e da apresentação HTML auto-contida.
