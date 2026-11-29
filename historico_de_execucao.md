@@ -118,3 +118,18 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * Renderizador isométrico real com iluminação de estúdio e ordenação real por triângulo (`preview_3d_montada.png` Dia Branco Arquitetônico vs. Noite com LED quente nas janelas e claraboias; `preview_vista_explodida.png` real em 5 camadas; `preview_catalogo_pecas.png` com render 3D de todas as peças reais).
    * Capa fotorrealista de estúdio (`capa_conceito_estudio.png`) gerada diretamente a partir do print real do prédio em acabamento **Branco Arquitetônico + Esquadrias Escuras + LED Quente**.
    * Apresentação comercial `APRESENTACAO_CLIENTE.html` atualizada (100% fiel ao prédio real!).
+
+---
+
+## 29/11/2026 — Teste em Prédio Multi-Andares com Pele de Vidro (`Wellness center Sama.ifc`) + Upgrade do Motor v2.0
+
+### O que foi feito
+1. **Suporte nativo a prédios modernos de pele de vidro (`src/extrator_envoltoria.py` e `src/engenharia_maquete.py`):**
+   * Adicionado suporte a `IfcPlate` (painéis de vidro de fachada cortina — tratados como aberturas iluminadas por LED + cortes de acetato), `IfcMember` (montantes estruturais de fachada cortina), `IfcColumn` (pilares externos) e lajes de pavimento vazadas no miolo central (para a luz da Torre de LED subir livremente entre os andares).
+   * Ignorados automaticamente elementos de rua/calçada (`STREET`, `ROAD`) e escadas internas (`LANDING`, `STRINGER`, `STAIR`).
+   * Corrigido bug de borda em `identificar_faixas_de_volumes` para arquivos cujo primeiro grupo de cotas tem espessura `< 1 m`.
+   * Melhorada a renderização de janelas/vidros em `src/visualizador.py` usando a própria malha 3D real dos painéis de vidro (eliminando serrilhamento em prédios rotacionados ou fachadas inclinadas!).
+2. **Validação real no `wellness_center_sama.ifc` (`20,3 MB`, Revit 2021, 3 pavimentos, 12,4 m de altura) na escala `1:100`:**
+   * Dimensões finais: **`24,3 × 20,2 × 11,8 cm`**.
+   * Resultado: **`7` peças 3D reais** (`CASCA-A/B` com toda a grade da fachada cortina, `MARQ-01` pergolado ripado separado sem suporte, `COB` telhado inclinado removível, `BASE-A/B` oca com encaixe dovetail e `TORRE-LED-1`), **`5` mesas `.3mf`** na Bambu Lab A1, apenas **`~349 g` de PLA**, **`110` cortes de acetato**, **0 peças inválidas**, **0 peças fora da mesa**.
+   * Todos os `5/5` testes automatizados continuaram passando.

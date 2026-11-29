@@ -928,7 +928,8 @@ def gerar_pecas_maquete_3d_real(
             larg_h = float(max(ext[0], ext[1]))
             alt_v = float(ext[2])
             if larg_h >= 2.2 and alt_v >= 2.2:
-                janelas_3d_mm.append((vmin_mm, vmax_mm))
+                # Guarda a própria malha 3D real do vidro/janela (funciona perfeito mesmo em fachadas inclinadas ou curvas!)
+                janelas_3d_mm.append((verts_mm.copy(), elem.faces.copy()))
                 tipo_ab = "porta" if "PORTA" in elem.nome_ifc.upper() else "janela"
                 cortes_acetato.append(
                     CorteAcetato(
@@ -942,12 +943,24 @@ def gerar_pecas_maquete_3d_real(
                 )
             continue
 
-        esp_min = 2.0 if elem.papel in ("parede_externa", "cobertura") else 1.8
+        esp_min = 2.0 if elem.papel in ("parede_externa", "cobertura", "laje_pavimento") else 1.8
         sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min)
         if sol is None:
             continue
 
         if elem.papel == "parede_externa":
+            solidos_paredes.append(sol)
+        elif elem.papel == "laje_pavimento":
+            # Vaza um grande miolo central na laje intermediária para a luz da Torre de LED subir entre os andares!
+            b_laje = sol.bounding_box()
+            lx_l, ly_l = b_laje[3] - b_laje[0], b_laje[4] - b_laje[1]
+            if lx_l > 50.0 and ly_l > 50.0:
+                margem_anel = 16.0
+                miolo_led = mf.Manifold.cube(
+                    [lx_l - 2 * margem_anel, ly_l - 2 * margem_anel, (b_laje[5] - b_laje[2]) + 4.0],
+                    center=False,
+                ).translate([b_laje[0] + margem_anel, b_laje[1] + margem_anel, b_laje[2] - 2.0])
+                sol = sol - miolo_led
             solidos_paredes.append(sol)
         elif elem.papel == "marquise":
             solidos_marquises.append(sol)

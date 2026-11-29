@@ -698,35 +698,15 @@ def _desenhar_malhas_sombreadas(
 
 
 def _caixas_janelas_para_malha(janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]]) -> tuple[np.ndarray, np.ndarray]:
-    """Cria pequenos blocos luminosos exatamente dentro dos vãos reais das janelas externas."""
+    """Combina as malhas 3D reais das janelas/vidros externos para o render de LED (funciona até em fachadas inclinadas!)."""
     verts_list = []
     faces_list = []
     offset = 0
-    faces_cubo = np.array(
-        [
-            [0, 1, 2], [0, 2, 3],
-            [4, 6, 5], [4, 7, 6],
-            [0, 4, 5], [0, 5, 1],
-            [2, 6, 7], [2, 7, 3],
-            [0, 3, 7], [0, 7, 4],
-            [1, 5, 6], [1, 6, 2],
-        ],
-        dtype=np.int32,
-    )
-    for vmin, vmax in janelas_3d_mm:
-        # Expande 0,8 mm para garantir que o vidro/LED apareça nítido dentro do vão da parede engrossada
-        x0, y0, z0 = vmin - 0.8
-        x1, y1, z1 = vmax + 0.8
-        v = np.array(
-            [
-                [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
-                [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
-            ],
-            dtype=np.float64,
-        )
-        verts_list.append(v)
-        faces_list.append(faces_cubo + offset)
-        offset += 8
+    for item_a, item_b in janelas_3d_mm:
+        if item_a.ndim == 2 and item_b.ndim == 2 and len(item_a) >= 3 and len(item_b) >= 1:
+            verts_list.append(np.asarray(item_a, dtype=np.float64))
+            faces_list.append(np.asarray(item_b, dtype=np.int32) + offset)
+            offset += len(item_a)
     if not verts_list:
         return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int32)
     return np.vstack(verts_list), np.vstack(faces_list)
