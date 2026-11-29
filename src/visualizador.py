@@ -45,10 +45,11 @@ from src.montador_bambu import MesaBambu, manifold_para_trimesh
 CORES_CATEGORIA = {
     "fachada": ("#e2e8f0", "#1e3a8a", "Casca Externa / Fachada"),
     "marquise": ("#bae6fd", "#0369a1", "Marquise Saliente (s/ suporte)"),
+    "grade": ("#cbd5e1", "#334155", "Grades / Guarda-Corpos"),
     "claraboia": ("#fef08a", "#a16207", "Claraboia de Telhado (LED)"),
     "anel": ("#bbf7d0", "#15803d", "Anel Estrutural / LED"),
     "base": ("#fde68a", "#b45309", "Base Técnica (Fio LED)"),
-    "cobertura": ("#e9d5ff", "#7e22ce", "Cobertura Removível"),
+    "cobertura": ("#e9d5ff", "#7e22ce", "Cobertura / Terraço Removível"),
     "led": ("#fed7aa", "#c2410c", "Torre Central de LED"),
 }
 
@@ -478,13 +479,14 @@ def gerar_catalogo_todas_pecas(pecas: list[PecaPronta], caminho_png: Path) -> Pa
     if not pecas:
         return caminho_png
 
-    ordem_cat = {"fachada": 0, "marquise": 1, "claraboia": 2, "cobertura": 3, "base": 4, "anel": 5, "led": 6}
+    ordem_cat = {"fachada": 0, "marquise": 1, "grade": 2, "claraboia": 3, "cobertura": 4, "base": 5, "anel": 6, "led": 7}
     ordenadas = sorted(pecas, key=lambda p: (ordem_cat.get(p.categoria, 9), 0 if p.solido_ams else 1, p.codigo))
 
     # Cores RGB suaves para render 3D sombreado de cada categoria no catálogo
     rgb_cat = {
         "fachada": (0.92, 0.94, 0.98),
         "marquise": (0.72, 0.90, 0.99),
+        "grade": (0.42, 0.47, 0.55),
         "claraboia": (0.99, 0.92, 0.48),
         "anel": (0.73, 0.95, 0.81),
         "base": (0.98, 0.88, 0.56),
@@ -505,7 +507,7 @@ def gerar_catalogo_todas_pecas(pecas: list[PecaPronta], caminho_png: Path) -> Pa
         cor_fundo, cor_borda, _ = CORES_CATEGORIA.get(peca.categoria, ("#cbd5e1", "#334155", "Peça"))
         lx, ly, lz = peca.dimensoes_mm
 
-        if lz >= 10.0 or peca.categoria in ("marquise", "claraboia", "cobertura", "base", "led"):
+        if lz >= 10.0 or peca.categoria in ("marquise", "grade", "claraboia", "cobertura", "base", "led"):
             # Render 3D isométrico sombreado REAL da peça!
             m = manifold_para_trimesh(peca.solido_base)
             v = np.asarray(m.vertices, dtype=np.float64)
@@ -727,7 +729,7 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     """
     mont = projeto.montagem_3d_real
     malhas_prontas: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for chave in ("base", "casca", "marquises", "cobertura", "claraboias"):
+    for chave in ("base", "casca", "marquises", "cobertura", "claraboias", "grades"):
         sol = mont.get(chave)
         if sol is not None and not sol.is_empty():
             m = manifold_para_trimesh(sol)
@@ -738,7 +740,7 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     fig, (ax_dia, ax_noite) = plt.subplots(1, 2, figsize=(17, 6.8), dpi=170)
     fig.patch.set_facecolor("#0b1120")
 
-    # MODO DIA — Branco Arquitetônico de Estúdio + Esquadrias Grafite Escuro
+    # MODO DIA — Branco Arquitetônico de Estúdio + Esquadrias & Grades Grafite Escuro
     ax_dia.set_facecolor("#e8eef5")
     itens_dia = []
     if "base" in malhas_prontas:
@@ -751,6 +753,8 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
         itens_dia.append((*malhas_prontas["cobertura"], (0.91, 0.93, 0.95), 0.0))
     if "claraboias" in malhas_prontas:
         itens_dia.append((*malhas_prontas["claraboias"], (0.78, 0.85, 0.92), 0.1))
+    if "grades" in malhas_prontas:
+        itens_dia.append((*malhas_prontas["grades"], (0.28, 0.32, 0.38), 0.05))
     if len(jan_v) > 0:
         itens_dia.append((jan_v, jan_f, (0.18, 0.22, 0.28), 0.15))
 
@@ -762,7 +766,7 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     ax_dia.set_aspect("equal")
     ax_dia.set_xticks([])
     ax_dia.set_yticks([])
-    ax_dia.set_title("MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Esquadrias Grafite)",
+    ax_dia.set_title("MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Esquadrias & Grades)",
                      fontsize=10.2, fontweight="bold", color="#f8fafc", pad=10)
 
     # MODO NOITE — Maquete Real com Iluminação Interna em LED Quente (3000K)
@@ -776,6 +780,8 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
         itens_noite.append((*malhas_prontas["marquises"], (0.42, 0.44, 0.50), 0.0))
     if "cobertura" in malhas_prontas:
         itens_noite.append((*malhas_prontas["cobertura"], (0.27, 0.30, 0.37), 0.0))
+    if "grades" in malhas_prontas:
+        itens_noite.append((*malhas_prontas["grades"], (0.45, 0.49, 0.56), 0.05))
     if "claraboias" in malhas_prontas:
         itens_noite.append((*malhas_prontas["claraboias"], (1.0, 0.85, 0.38), 0.88))
     if len(jan_v) > 0:
@@ -941,7 +947,8 @@ def calcular_explosao_todas_pecas(projeto) -> list[dict]:
         "fachada": 0.0,
         "led": alt_ref * 0.55,
         "marquise": alt_ref * 0.85,
-        "cobertura": alt_ref * 1.45,
+        "cobertura": alt_ref * 1.25,
+        "grade": alt_ref * 1.75,
         "claraboia": alt_ref * 2.10,
         "anel": alt_ref * 0.35,
     }
@@ -951,6 +958,7 @@ def calcular_explosao_todas_pecas(projeto) -> list[dict]:
         "led": 0.0,
         "marquise": 0.55,
         "cobertura": 0.36,
+        "grade": 0.36,
         "claraboia": 0.35,
         "anel": 0.35,
     }
@@ -1021,6 +1029,7 @@ def exportar_3d_montado_e_explodido(projeto, pasta_saida: Path) -> dict:
     rgb_cat = {
         "fachada": [0.94, 0.95, 0.97],
         "marquise": [0.56, 0.84, 0.98],
+        "grade": [0.36, 0.41, 0.49],
         "claraboia": [0.99, 0.88, 0.36],
         "cobertura": [0.85, 0.76, 0.98],
         "base": [0.96, 0.84, 0.48],
@@ -1123,6 +1132,7 @@ def gerar_vista_explodida_total_png(projeto, caminho_png: Path) -> Path:
     rgb_cat = {
         "fachada": (0.91, 0.94, 0.98),
         "marquise": (0.56, 0.84, 0.98),
+        "grade": (0.38, 0.43, 0.52),
         "claraboia": (0.99, 0.89, 0.38),
         "cobertura": (0.85, 0.76, 0.98),
         "base": (0.97, 0.84, 0.46),

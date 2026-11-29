@@ -786,14 +786,96 @@ def _garantir_espessura_minima_verts(verts_mm: np.ndarray, espessura_min_mm: flo
 # sem mover o centro da peça nem apagar os furos das janelas!
 
 
+def _extrudar_laje_por_topo_2d(malha: trimesh.Trimesh, espessura_min_mm: float = 2.0) -> mf.Manifold | None:
+    """
+    Fallback exato (sem convex_hull!) para lajes e telhados em formato de L, U ou
+    com buracos de claraboia: projeta os triângulos voltados para cima em 2D,
+    preserva o recorte exato e extruda de z_min até z_max!
+    """
+    try:
+        verts = np.asarray(malha.vertices, dtype=np.float64)
+        faces = np.asarray(malha.faces, dtype=np.int32)
+        normais = np.asarray(malha.face_normals, dtype=np.float64)
+        z_min = float(verts[:, 2].min())
+        z_max = float(verts[:, 2].max())
+        altura = max(z_max - z_min, espessura_min_mm)
+
+        mask_topo = np.abs(normais[:, 2]) > 0.65
+        if not np.any(mask_topo):
+            return None
+
+        polys = []
+        for f in faces[mask_topo]:
+            pts = verts[f, :2]
+            p = Polygon(pts)
+            if p.is_valid and p.area > 0.25:
+                polys.append(p)
+        if not polys:
+            return None
+
+        uniao = unary_union(polys).buffer(0.05, join_style=2).buffer(-0.05, join_style=2)
+        if uniao.is_empty:
+            return None
+        return poligono_shapely_para_manifold(uniao, z_min, altura)
+    except Exception:
+        return None
+
+
+# Explicação simples da função acima:
+# Quando um telhado ou laje em formato de "L" vem com defeitinho do Revit, esta
+# função lê o contorno verdadeiro de cima dele e reconstrói uma laje 100% fiel
+# sem nunca deformar o formato em L!
+
+
+def _converter_grade_para_manifold(
+    verts_mm: np.ndarray,
+    faces: np.ndarray,
+    espessura_barra_mm: float = 1.15,
+) -> mf.Manifold | None:
+    """
+    Converte um guarda-corpo (IfcRailing) em um sólido 100% imprimível na Bambu A1:
+    separa cada tubo/montante individual da grade e engrossa cada barrinha fina para
+    no mínimo 1,15 mm (cerca de 3 linhas do bico de 0,4 mm) sem fundir os vãos!
+    """
+    try:
+        malha_completa = trimesh.Trimesh(vertices=verts_mm, faces=faces, process=True)
+        componentes = malha_completa.split(only_watertight=False)
+        barras_mf: list[mf.Manifold] = []
+
+        for comp in componentes:
+            v = np.asarray(comp.vertices, dtype=np.float64)
+            f = np.asarray(comp.faces, dtype=np.int32)
+            if len(v) < 4 or len(f) < 4:
+                continue
+            v_eng = _garantir_espessura_minima_verts(v, espessura_barra_mm)
+            sol = _malha_para_manifold_seguro(v_eng, f, espessura_min_mm=espessura_barra_mm, eh_laje_horizontal=False)
+            if sol is not None and not sol.is_empty():
+                barras_mf.append(sol)
+
+        if not barras_mf:
+            return None
+        return mf.Manifold.batch_boolean(barras_mf, mf.OpType.Add) if len(barras_mf) > 1 else barras_mf[0]
+    except Exception:
+        return None
+
+
+# Explicação simples da função acima:
+# Pega cada barrinha e poste do guarda-corpo do terraço, dá uma grossura mínima
+# de 1,15 mm para não quebrar na hora de tirar da mesa da Bambu A1 e une tudo em
+# uma grade fiel e 100% fechada!
+
+
 def _malha_para_manifold_seguro(
     verts_mm: np.ndarray,
     faces: np.ndarray,
     espessura_min_mm: float = 2.0,
+    eh_laje_horizontal: bool = False,
 ) -> mf.Manifold | None:
     """
     Converte a malha 3D real de um elemento do IFC para um sólido Manifold3D 100%
     fechado (watertight), aplicando engrossamento mínimo e reparo automático.
+    Para lajes/telhados horizontais, usa reconstrução exata por contorno 2D em vez
+    de convex_hull para nunca perder formatos em L, U ou chanfros!
     """
     if len(verts_mm) < 4 or len(faces) < 4:
         return None
@@ -819,9 +901,16 @@ def _malha_para_manifold_seguro(
         if not sol.is_empty() and sol.status() == mf.Error.NoError:
             return sol
     except Exception:
-        pass
+        malha = None
 
-    # Fallback seguro: usa envoltório convexo fechado da peça (só se a malha original do Revit estava quebrada)
+    # Fallback exato para lajes/telhados (mantém formato L/U/chanfro sem nunca virar rampa!)
+    if eh_laje_horizontal:
+        m_ref = malha if malha is not None else trimesh.Trimesh(vertices=v_adj, faces=faces, process=True)
+        sol_laje = _extrudar_laje_por_topo_2d(m_ref, espessura_min_mm)
+        if sol_laje is not None and not sol_laje.is_empty():
+            return sol_laje
+
+    # Fallback seguro para pequenas peças convexas (pilares, barras, muretas simples)
     try:
         hull = trimesh.Trimesh(vertices=v_adj, faces=faces, process=True).convex_hull
         if hull.volume > 1.0:
@@ -915,6 +1004,7 @@ def gerar_pecas_maquete_3d_real(
     solidos_marquises: list[mf.Manifold] = []
     solidos_coberturas: list[mf.Manifold] = []
     solidos_claraboias: list[mf.Manifold] = []
+    solidos_grades: list[mf.Manifold] = []
     janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = []
     cortes_acetato: list[CorteAcetato] = []
 
@@ -943,15 +1033,22 @@ def gerar_pecas_maquete_3d_real(
                 )
             continue
 
+        if elem.papel == "grade":
+            sol_g = _converter_grade_para_manifold(verts_mm, elem.faces, espessura_barra_mm=1.15)
+            if sol_g is not None and not sol_g.is_empty():
+                solidos_grades.append(sol_g)
+            continue
+
+        eh_laje = elem.papel in ("cobertura", "marquise", "laje_pavimento")
         esp_min = 2.0 if elem.papel in ("parede_externa", "cobertura", "laje_pavimento") else 1.8
-        sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min)
+        sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min, eh_laje_horizontal=eh_laje)
         if sol is None:
             continue
 
         if elem.papel == "parede_externa":
             solidos_paredes.append(sol)
         elif elem.papel == "laje_pavimento":
-            # Vaza um grande miolo central na laje intermediária para a luz da Torre de LED subir entre os andares!
+            # Vaza um grande miolo central na laje estritamente interna para a luz da Torre de LED subir entre os andares!
             b_laje = sol.bounding_box()
             lx_l, ly_l = b_laje[3] - b_laje[0], b_laje[4] - b_laje[1]
             if lx_l > 50.0 and ly_l > 50.0:
@@ -1047,7 +1144,7 @@ def gerar_pecas_maquete_3d_real(
                 usar_dovetail=False,
             )
 
-    # 4. COBERTURA REAL REMOVÍVEL (telhados reais em degrau — abre por cima para manutenção do LED!)
+    # 4. COBERTURA REAL REMOVÍVEL + TERRAÇOS EXPOSTOS (100% fechados e fiéis ao recorte real!)
     if solidos_coberturas:
         cobertura_real = mf.Manifold.batch_boolean(solidos_coberturas, mf.OpType.Add)
         montagem_3d_real["cobertura"] = cobertura_real
@@ -1055,8 +1152,20 @@ def gerar_pecas_maquete_3d_real(
             cobertura_real,
             "COB",
             "cobertura",
-            "Cobertura real em degraus (removível sem cola definitiva para acesso e manutenção do LED)",
+            "Cobertura real em degraus / terraços (removível sem cola definitiva para acesso ao LED)",
             usar_dovetail=True,
+        )
+
+    # 4B. GRADES E GUARDA-CORPOS EXTERNOS DE TERRAÇO/SACADA (peças dedicadas c/ barras reforçadas >= 1,15 mm!)
+    if solidos_grades:
+        grades_real = mf.Manifold.batch_boolean(solidos_grades, mf.OpType.Add)
+        montagem_3d_real["grades"] = grades_real
+        adicionar_pecas_divididas(
+            grades_real,
+            "GRADE",
+            "grade",
+            "Guarda-corpos/grades externas do terraço e sacadas (barras reforçadas p/ bico 0,4 mm)",
+            usar_dovetail=False,
         )
 
     # 5. BASE TÉCNICA OCA (contorno real do prédio + aba elegante de 10 mm + canal oculto do fio LED)

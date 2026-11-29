@@ -151,3 +151,19 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
      * Slider **"Explodir Peças (0% → 100%)"** + botão **"Animar Explosão"**;
      * Botão **"Modo Noite (LED)"**, **"Branco Arquitetônico / Cores por Peça"** e chips individuais para ocultar/mostrar qualquer peça (ex: abrir a cobertura para espiar a torre de LED por dentro!).
 4. **Atualizados os dois projetos reais:** `saida/wellness_1_100/` e `saida/madalosso_1_150/`.
+
+---
+
+## 29/11/2026 — Correção de Fidelidade 100% (`v2.2`): Telhados em Degrau, Terraços Fechados e Grades/Guarda-Corpos (`IfcRailing`)
+
+### O que foi corrigido após inspeção visual das 4 setas apontadas pelo usuário
+1. **Telhados e Terraços Expostos 100% Fechados (`src/extrator_envoltoria.py` e `src/engenharia_maquete.py`):**
+   * Toda laje/telhado elevada que possui área exposta a céu aberto (sem outra laje cobrindo acima) agora é mantida **100% fechada e fiel** (recuperando o telhado da ala esquerda e o terraço completo do 3º andar no `Wellness center Sama`).
+   * Adicionado fallback `_extrudar_laje_por_topo_2d` (em vez de `convex_hull`) para preservar perfeitamente recortes em L/U/chanfro de lajes do Revit sem nunca deformá-las.
+   * Restringida detecção de marquises apenas a elementos horizontais (`dz <= 1,2 m`), eliminando escadas/rampas falsas.
+2. **Grades e Guarda-Corpos Externos (`IfcRailing`):**
+   * Incluídos guarda-corpos horizontais externos de terraço e sacada como família dedicada `GRADE` com `_converter_grade_para_manifold` reforçando cada barra fina para `>= 1,15 mm` (imprimível com firmeza no bico `0,4 mm` e destacável em grafite escuro!).
+3. **Estudo do repositório `SionStudyHub/sion-pet-idealizer`:**
+   * Analisadas as boas práticas de workflow de IA 3D (`CLAUDE.md` / `tools/compare_grids.py` — inspeção visual de 4 vistas, checagem de bloqueadores reais e reparo de malha) para evoluir ainda mais nosso fluxo de conferência visual.
+4. **Revalidação no `Wellness center Sama` (`1:100`):**
+   * `8` peças 3D reais (`CASCA-A/B`, `GRADE`, `COB-A/B`, `BASE-A/B`, `TORRE-LED-1`), `7` mesas `.3mf`, `~418 g` PLA, **0 peças inválidas**, **0 peças fora da mesa**, nova capa fotorrealista 100% fiel e **5/5 testes passando**.

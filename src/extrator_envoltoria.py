@@ -869,6 +869,7 @@ def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -
     portas_cand = [d for d in modelo.by_type("IfcDoor") if not _eh_cosmetico_ou_terreno(d)]
     pilares_cand = [c for c in modelo.by_type("IfcColumn") if not _eh_cosmetico_ou_terreno(c)]
     paineis_cand = [p for p in modelo.by_type("IfcPlate") if not _eh_cosmetico_ou_terreno(p)]
+    grades_cand = [rg for rg in modelo.by_type("IfcRailing") if not _eh_cosmetico_ou_terreno(rg)]
     # Só inclui IfcMember se forem montantes de fachada cortina (ignora arquivos com dezenas de milhares de barras de gradil!)
     membros_brutos = [mb for mb in modelo.by_type("IfcMember") if not _eh_cosmetico_ou_terreno(mb)]
     membros_cand = [
@@ -881,7 +882,7 @@ def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -
 
     vistos: set[int] = set()
     todos_cand = []
-    for el in paredes_cand + telhados_cand + lajes_cand + janelas_cand + portas_cand + pilares_cand + paineis_cand + membros_cand:
+    for el in paredes_cand + telhados_cand + lajes_cand + janelas_cand + portas_cand + pilares_cand + paineis_cand + grades_cand + membros_cand:
         if el.id() not in vistos:
             vistos.add(el.id())
             todos_cand.append(el)
@@ -1014,37 +1015,63 @@ def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -
             else:
                 paredes_descartadas += 1
 
-        # B) TELHADOS, MARQUISES, CLARABOIAS E LAJES DE PAVIMENTO/SACADA (IfcRoof e IfcSlab elevados)
+        # B) TELHADOS, MARQUISES, CLARABOIAS E LAJES DE TERRAÇO/PAVIMENTO (IfcRoof e IfcSlab elevados)
         elif tipo in ("IfcRoof", "IfcSlab"):
             # Ignora pisos térreos e rampas de calçada que começam junto ao chão (z_min < z_solo + 1,5 m)
             if z_min < z_solo + 1.5:
                 continue
 
-            # Exige estar encostado ou sobre o corpo principal do prédio (descarta lajes de guaritas/anexos distantes)
+            # Ignora pisos internos finos decorativos (ex: piso de madeira interno sobre laje)
+            if "WOOD" in nome_up or "RECEPTION" in nome_up:
+                continue
+
+            # Exige estar encostado ou sobre o corpo principal do prédio
             if not corpo_principal.buffer(1.2).intersects(poly):
                 continue
 
+            dz_laje = z_max - z_min
             area_tot = max(poly.area, 1e-4)
             area_fora = poly.difference(corpo_principal.buffer(0.15)).area
             fracao_fora = area_fora / area_tot
             eh_topo_predio = z_max >= (z_topo_max - 1.6)
 
+            # Verifica se existe outra laje/telhado cobrindo esta laje por cima (se NÃO houver, é telhado ou terraço exposto!)
+            lajes_acima = [
+                outro["poly_2d"] for outro in itens_geo
+                if outro["tipo"] in ("IfcSlab", "IfcRoof")
+                and outro["id"] != item["id"]
+                and float(outro["vmin"][2]) > z_max + 0.6
+                and outro["poly_2d"].area >= 10.0
+            ]
+            if lajes_acima:
+                coberta_acima = unary_union(lajes_acima)
+                area_exposta = poly.difference(coberta_acima.buffer(0.2)).area
+                fracao_exposta = area_exposta / area_tot
+            else:
+                fracao_exposta = 1.0
+
             if "TRANSLUCIDA" in nome_up or "CLARABOIA" in nome_up:
                 elementos_brutos.append(("claraboia", item))
-            elif fracao_fora >= 0.38 and area_fora >= 1.5 and ("TELHADO" in nome_up or "LAJE" in nome_up or "FLOOR" in nome_up):
-                # Laje ou telhado saliente projetado para FORA das paredes (e elevado!) = MARQUISE!
+            elif fracao_fora >= 0.38 and area_fora >= 1.5 and dz_laje <= 1.2 and ("TELHADO" in nome_up or "LAJE" in nome_up or "FLOOR" in nome_up):
+                # Marquise real é horizontal (dz <= 1,2 m) projetada para FORA das paredes!
                 elementos_brutos.append(("marquise", item))
-            elif tipo == "IfcRoof" or "TELHADO" in nome_up or eh_topo_predio:
+            elif tipo == "IfcRoof" or "TELHADO" in nome_up or eh_topo_predio or (fracao_exposta >= 0.25 and area_tot >= 15.0):
+                # Qualquer telhado ou laje de terraço exposta a céu aberto (mesmo em degrau mais baixo!) fica 100% fechada e fiel!
                 elementos_brutos.append(("cobertura", item))
             elif area_tot >= 15.0 and (z_min >= z_solo + 2.5):
-                # Em prédios com pele de vidro/varandas, preserva lajes intermediárias como faixas estruturais de fachada!
+                # Laje estritamente interna entre andares em prédios de pele de vidro -> anel vazado p/ LED
                 tem_curtain_wall = any(i["tipo"] == "IfcPlate" for i in itens_geo)
                 if tem_curtain_wall:
                     elementos_brutos.append(("laje_pavimento", item))
-                elif z_min >= z_solo + altura_total_m * 0.55:
-                    elementos_brutos.append(("cobertura", item))
 
-        # C) MONTANTES DE FACHADA CORTINA E PILARES EXTERNOS (IfcMember e IfcColumn)
+        # C) GRADES E GUARDA-CORPOS EXTERNOS DE TERRAÇO/SACADA (IfcRailing)
+        elif tipo == "IfcRailing":
+            dz_grade = z_max - z_min
+            # Guarda-corpo horizontal de terraço/sacada tem altura ~0,8–1,5 m (descarta corrimãos inclinados altos de escada interna!)
+            if dz_grade <= 1.65 and z_min >= z_solo + 2.0 and corpo_principal.buffer(1.5).intersects(poly):
+                elementos_brutos.append(("grade", item))
+
+        # D) MONTANTES DE FACHADA CORTINA E PILARES EXTERNOS (IfcMember e IfcColumn)
         elif tipo in ("IfcMember", "IfcColumn"):
             if corpo_principal.buffer(2.5).intersects(poly):
                 eh_ext_est = (tipo == "IfcColumn") or any(
@@ -1054,7 +1081,7 @@ def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -
                 if eh_ext_est:
                     elementos_brutos.append(("parede_externa", item))
 
-        # D) PAINÉIS DE VIDRO DE FACHADA CORTINA (IfcPlate), JANELAS E PORTAS EXTERNAS
+        # E) PAINÉIS DE VIDRO DE FACHADA CORTINA (IfcPlate), JANELAS E PORTAS EXTERNAS
         elif tipo in ("IfcWindow", "IfcDoor", "IfcPlate"):
             eh_ext_ab = any(
                 (z_max >= z0 + 0.1 and z_min <= z1 - 0.1 and cont.exterior.distance(poly) <= 1.2)
