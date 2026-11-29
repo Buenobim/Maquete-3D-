@@ -167,3 +167,18 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * Analisadas as boas práticas de workflow de IA 3D (`CLAUDE.md` / `tools/compare_grids.py` — inspeção visual de 4 vistas, checagem de bloqueadores reais e reparo de malha) para evoluir ainda mais nosso fluxo de conferência visual.
 4. **Revalidação no `Wellness center Sama` (`1:100`):**
    * `8` peças 3D reais (`CASCA-A/B`, `GRADE`, `COB-A/B`, `BASE-A/B`, `TORRE-LED-1`), `7` mesas `.3mf`, `~418 g` PLA, **0 peças inválidas**, **0 peças fora da mesa**, nova capa fotorrealista 100% fiel e **5/5 testes passando**.
+
+---
+
+## 29/11/2026 — Engenharia Zero-Sobreposição (`v2.3`) + Inspetor Matemático de Colisão + Auditoria 4 Vistas
+
+### O que foi feito (combinando o feedback do usuário + técnicas do `sion-pet-idealizer`)
+1. **Corte Booleano de Hierarquia Física — Zero Sobreposição (`src/engenharia_maquete.py`):**
+   * Garantido que **nenhuma peça invade outra na posição montada**, seguindo a hierarquia física real de montagem:
+     * `BASE` apara sobras inferiores da `CASCA`;
+     * `COBERTURA / LAJES (COB)` **se sobressaem lisas e contínuas** e **aparam pilares e paredes da `CASCA`** rente às faces inferior/superior da laje (eliminando 100% os pilares varando o telhado!);
+     * `CASCA + COB` aparam `GRADES`, `MARQUISES`, `CLARABOIAS` e a `TORRE-LED-1`.
+2. **Inspetor Matemático de Colisão (`verificar_colisoes_entre_pecas` em `src/montador_bambu.py`):**
+   * Inspirado no relatório de clipping/clearance do `sion-pet-idealizer` (`fit_avatar_mesh.py`), testa a interseção booleana 3D (`^`) entre **todos os pares de peças** na posição montada e reporta `colisoes_entre_pecas` e `volume_sobreposicao_mm3` no `resumo_maquete.json`.
+3. **Auditoria Visual de 4 Vistas (`gerar_auditoria_4_vistas` em `src/visualizador.py`):**
+   * Inspirada no `compare_grids.py` do `sion-pet-idealizer`, gera automaticamente `preview_4_vistas_auditoria.png` (Frente, Trás, Esquerda, Direita) com o selo de aprovação de sobreposição `0,0 mm³`.

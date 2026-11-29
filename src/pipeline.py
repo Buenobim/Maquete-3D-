@@ -31,6 +31,7 @@ from src.gerador_guia import gerar_apresentacao_comercial_html, gerar_guia_monta
 from src.montador_bambu import exportar_projeto_bambu
 from src.visualizador import (
     exportar_3d_montado_e_explodido,
+    gerar_auditoria_4_vistas,
     gerar_catalogo_todas_pecas,
     gerar_preview_3d_montada,
     gerar_preview_mesas_a1,
@@ -89,9 +90,15 @@ def executar_pipeline_completo(
     # Etapa 4: Gera imagens de pré-visualização 3D reais, vista explodida total, STLs 3D montado/explodido, guia e HTML 3D!
     preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
     extras_3d = {}
+    preview_4_vistas = None
     if modo_3d_real and projeto.montagem_3d_real:
         preview_3d = gerar_render_3d_real_sombreado(projeto, pasta_saida / "preview_3d_montada.png")
         preview_explodida = gerar_vista_explodida_total_png(projeto, pasta_saida / "preview_vista_explodida.png")
+        preview_4_vistas = gerar_auditoria_4_vistas(
+            projeto,
+            pasta_saida / "preview_4_vistas_auditoria.png",
+            volume_sobreposicao_mm3=resumo_exp.get("volume_sobreposicao_mm3", 0.0),
+        )
         extras_3d = exportar_3d_montado_e_explodido(projeto, pasta_saida)
     else:
         preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
@@ -126,10 +133,13 @@ def executar_pipeline_completo(
         "cortes_acetato": len(projeto.cortes_acetato),
         "pecas_invalidas": resumo_exp["pecas_invalidas"],
         "pecas_fora_limite": resumo_exp["pecas_fora_limite"],
+        "colisoes_entre_pecas": resumo_exp["colisoes_entre_pecas"],
+        "volume_sobreposicao_mm3": resumo_exp["volume_sobreposicao_mm3"],
         "arquivos": {
             "apresentacao_cliente_html": str(apresentacao_html),
             "stl_3d_montado": str(extras_3d["stl_montado"]) if "stl_montado" in extras_3d else None,
             "stl_3d_explodido": str(extras_3d["stl_explodido"]) if "stl_explodido" in extras_3d else None,
+            "preview_4_vistas_auditoria": str(preview_4_vistas) if preview_4_vistas else None,
             "preview_envoltoria": str(preview_env),
             "preview_3d_montada": str(preview_3d),
             "preview_vista_explodida": str(preview_explodida),

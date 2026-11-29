@@ -1106,69 +1106,37 @@ def gerar_pecas_maquete_3d_real(
                 )
             )
 
-    # 1. CASCA EXTERNA REAL (paredes externas + degraus de platibanda + ACM + barrilete — 100% oca por dentro!)
-    if solidos_paredes:
-        casca_real = mf.Manifold.batch_boolean(solidos_paredes, mf.OpType.Add)
-        montagem_3d_real["casca"] = casca_real
-        adicionar_pecas_divididas(
-            casca_real,
-            "CASCA",
-            "fachada",
-            "Módulo real da casca externa (paredes, platibandas em degrau, ACM, barrilete e vãos de janela)",
-            usar_dovetail=True,
-        )
+    # ==========================================================================
+    # ETAPA CRÍTICA DE IMPRESSÃO 3D: ZERO SOBREPOSIÇÃO ENTRE PEÇAS!
+    # Hierarquia física real (para encaixar sem bater plástico com plástico):
+    #   1) BASE manda embaixo;
+    #   2) COBERTURA / LAJES (COB) mandam sobre CASCA -> lajes se sobressaem
+    #      inteiras e lisas, e pilares/paredes são cortados rente abaixo/acima!
+    #   3) CASCA + COB mandam sobre MARQUISES, GRADES e CLARABOIAS!
+    #   4) TORRE-LED para antes da cobertura superior (zero invasão).
+    # ==========================================================================
 
-    # 2. MARQUISES SALIENTES SEPARADAS (impressas planas sem suportes feios!)
+    def _expandir_3d_sutil(sol: mf.Manifold, folga: float = 0.12) -> mf.Manifold:
+        """Expande levemente um sólido nos 3 eixos (±folga) criando folga física real de encaixe sem sobreposição."""
+        deslocados = [
+            sol,
+            sol.translate([0.0, 0.0, folga]),
+            sol.translate([0.0, 0.0, -folga]),
+            sol.translate([folga, 0.0, 0.0]),
+            sol.translate([-folga, 0.0, 0.0]),
+            sol.translate([0.0, folga, 0.0]),
+            sol.translate([0.0, -folga, 0.0]),
+        ]
+        return mf.Manifold.batch_boolean(deslocados, mf.OpType.Add)
+
+    # A) Constrói os sólidos-mestres na posição montada real ANTES de fatiar
+    casca_real = mf.Manifold.batch_boolean(solidos_paredes, mf.OpType.Add) if solidos_paredes else mf.Manifold()
+    cobertura_real = mf.Manifold.batch_boolean(solidos_coberturas, mf.OpType.Add) if solidos_coberturas else mf.Manifold()
+    grades_real = mf.Manifold.batch_boolean(solidos_grades, mf.OpType.Add) if solidos_grades else mf.Manifold()
     marquises_agrupadas = _agrupar_solidos_proximos(solidos_marquises, margem_mm=2.5)
-    if marquises_agrupadas:
-        montagem_3d_real["marquises"] = mf.Manifold.batch_boolean(marquises_agrupadas, mf.OpType.Add)
-        for idx_m, marq in enumerate(marquises_agrupadas, start=1):
-            adicionar_pecas_divididas(
-                marq,
-                f"MARQ-{idx_m:02d}",
-                "marquise",
-                f"Marquise saliente #{idx_m} (peça separada sem suporte para encaixar/colar na fachada)",
-                usar_dovetail=True,
-            )
-
-    # 3. CLARABOIAS / DOMOS DO TELHADO SEPARADOS (deixam passar luz do LED pelo telhado!)
     claraboias_agrupadas = _agrupar_solidos_proximos(solidos_claraboias, margem_mm=3.0)
-    if claraboias_agrupadas:
-        montagem_3d_real["claraboias"] = mf.Manifold.batch_boolean(claraboias_agrupadas, mf.OpType.Add)
-        for idx_c, clara in enumerate(claraboias_agrupadas, start=1):
-            adicionar_pecas_divididas(
-                clara,
-                f"CLARA-{idx_c:02d}",
-                "claraboia",
-                f"Claraboia de telhado #{idx_c} (encaixa sobre a cobertura c/ acetato fosco p/ luz LED)",
-                usar_dovetail=False,
-            )
 
-    # 4. COBERTURA REAL REMOVÍVEL + TERRAÇOS EXPOSTOS (100% fechados e fiéis ao recorte real!)
-    if solidos_coberturas:
-        cobertura_real = mf.Manifold.batch_boolean(solidos_coberturas, mf.OpType.Add)
-        montagem_3d_real["cobertura"] = cobertura_real
-        adicionar_pecas_divididas(
-            cobertura_real,
-            "COB",
-            "cobertura",
-            "Cobertura real em degraus / terraços (removível sem cola definitiva para acesso ao LED)",
-            usar_dovetail=True,
-        )
-
-    # 4B. GRADES E GUARDA-CORPOS EXTERNOS DE TERRAÇO/SACADA (peças dedicadas c/ barras reforçadas >= 1,15 mm!)
-    if solidos_grades:
-        grades_real = mf.Manifold.batch_boolean(solidos_grades, mf.OpType.Add)
-        montagem_3d_real["grades"] = grades_real
-        adicionar_pecas_divididas(
-            grades_real,
-            "GRADE",
-            "grade",
-            "Guarda-corpos/grades externas do terraço e sacadas (barras reforçadas p/ bico 0,4 mm)",
-            usar_dovetail=False,
-        )
-
-    # 5. BASE TÉCNICA OCA (contorno real do prédio + aba elegante de 10 mm + canal oculto do fio LED)
+    # B) Constrói a BASE TÉCNICA OCA na posição montada real (Z <= 0)
     pts_base_mm = [(x * fator_mm, y * fator_mm) for x, y in modelo_real.poligono_base_xy_m]
     poly_terreo = Polygon(pts_base_mm)
     if not poly_terreo.is_valid:
@@ -1201,6 +1169,102 @@ def gerar_pecas_maquete_3d_real(
     ).translate([float(centro_led.x), float(centro_led.y), -alt_base - 1.0])
     solido_base = solido_base - furo_fio
 
+    # C) APLICA CORTES BOOLEANOS DE ZERO-SOBREPOSIÇÃO (COM FOLGA REAL DE 0,12 mm PARA ENCAIXAR NA IMPRESSÃO!)
+    # 1. A BASE apara qualquer sobra inferior da CASCA
+    if not casca_real.is_empty() and not solido_base.is_empty():
+        casca_real = casca_real - _expandir_3d_sutil(solido_base, 0.10)
+
+    # 2. A COBERTURA / LAJES (COB) se sobressaem e APARAM pilares e paredes da CASCA!
+    if not casca_real.is_empty() and not cobertura_real.is_empty():
+        casca_real = casca_real - _expandir_3d_sutil(cobertura_real, 0.12)
+
+    # 3. CASCA + COBERTURA aparam as GRADES (pousam rente no terraço sem invadir a laje!)
+    if not grades_real.is_empty():
+        if not cobertura_real.is_empty():
+            grades_real = grades_real - _expandir_3d_sutil(cobertura_real, 0.10)
+        if not casca_real.is_empty():
+            grades_real = grades_real - _expandir_3d_sutil(casca_real, 0.10)
+
+    # 4. CASCA + COBERTURA aparam cada MARQUISE e cada CLARABOIA
+    marquises_limpas = []
+    for marq in marquises_agrupadas:
+        m_limpa = marq
+        if not casca_real.is_empty():
+            m_limpa = m_limpa - _expandir_3d_sutil(casca_real, 0.10)
+        if not cobertura_real.is_empty():
+            m_limpa = m_limpa - _expandir_3d_sutil(cobertura_real, 0.10)
+        if not m_limpa.is_empty() and m_limpa.volume() >= 25.0:
+            marquises_limpas.append(m_limpa)
+
+    claraboias_limpas = []
+    for clara in claraboias_agrupadas:
+        c_limpa = clara
+        if not cobertura_real.is_empty():
+            c_limpa = c_limpa - _expandir_3d_sutil(cobertura_real, 0.10)
+        if not casca_real.is_empty():
+            c_limpa = c_limpa - _expandir_3d_sutil(casca_real, 0.10)
+        if not c_limpa.is_empty() and c_limpa.volume() >= 25.0:
+            claraboias_limpas.append(c_limpa)
+
+    # D) Agora divide e registra todas as peças finais (já 100% livres de sobreposição!)
+    # 1. CASCA EXTERNA REAL (pilares e paredes cortados rente abaixo/acima das lajes!)
+    if not casca_real.is_empty():
+        montagem_3d_real["casca"] = casca_real
+        adicionar_pecas_divididas(
+            casca_real,
+            "CASCA",
+            "fachada",
+            "Módulo real da casca externa (pilares/paredes aparados rente às lajes — zero sobreposição)",
+            usar_dovetail=True,
+        )
+
+    # 2. MARQUISES SALIENTES SEPARADAS
+    if marquises_limpas:
+        montagem_3d_real["marquises"] = mf.Manifold.batch_boolean(marquises_limpas, mf.OpType.Add)
+        for idx_m, marq in enumerate(marquises_limpas, start=1):
+            adicionar_pecas_divididas(
+                marq,
+                f"MARQ-{idx_m:02d}",
+                "marquise",
+                f"Marquise saliente #{idx_m} (peça separada sem suporte, aparada rente à fachada)",
+                usar_dovetail=True,
+            )
+
+    # 3. CLARABOIAS SEPARADAS
+    if claraboias_limpas:
+        montagem_3d_real["claraboias"] = mf.Manifold.batch_boolean(claraboias_limpas, mf.OpType.Add)
+        for idx_c, clara in enumerate(claraboias_limpas, start=1):
+            adicionar_pecas_divididas(
+                clara,
+                f"CLARA-{idx_c:02d}",
+                "claraboia",
+                f"Claraboia de telhado #{idx_c} (encaixa sobre a cobertura c/ acetato fosco p/ luz LED)",
+                usar_dovetail=False,
+            )
+
+    # 4. COBERTURA REAL REMOVÍVEL + TERRAÇOS EXPOSTOS (100% contínua por cima, se sobressai aos pilares!)
+    if not cobertura_real.is_empty():
+        montagem_3d_real["cobertura"] = cobertura_real
+        adicionar_pecas_divididas(
+            cobertura_real,
+            "COB",
+            "cobertura",
+            "Cobertura real em degraus / terraços (laje contínua sobressaindo aos pilares — removível)",
+            usar_dovetail=True,
+        )
+
+    # 4B. GRADES E GUARDA-CORPOS EXTERNOS (pousam rente no terraço sem invadir a laje!)
+    if not grades_real.is_empty():
+        montagem_3d_real["grades"] = grades_real
+        adicionar_pecas_divididas(
+            grades_real,
+            "GRADE",
+            "grade",
+            "Guarda-corpos/grades externas do terraço e sacadas (aparadas rente à laje, barras >= 1,15 mm)",
+            usar_dovetail=False,
+        )
+
+    # 5. BASE TÉCNICA OCA
     montagem_3d_real["base"] = solido_base
     adicionar_pecas_divididas(
         solido_base,
@@ -1210,24 +1274,38 @@ def gerar_pecas_maquete_3d_real(
         usar_dovetail=True,
     )
 
-    # 6. TORRE CENTRAL DE LED (enrola fita LED em espiral iluminando todas as janelas e claraboias!)
-    alt_interna_mm = max(25.0, (lz_m * fator_mm) * 0.72)
+    # 6. TORRE CENTRAL DE LED (recortada automaticamente se tocar alguma cobertura/casca — zero colisão!)
+    alt_interna_mm = max(25.0, (lz_m * fator_mm) * 0.68)
     torres = construir_torre_led(alt_interna_mm, cfg_maq)
     if torres:
-        # Posiciona cada módulo da torre virtualmente empilhado no centro do prédio para o 3D montado e explodido
-        z_cursor = 0.0
+        z_cursor = 0.2
         torres_pos = []
+        torres_limpas = []
         for t in torres:
             b_t = t.solido_base.bounding_box()
             tx = float(centro_led.x) - (b_t[3] - b_t[0]) / 2.0
             ty = float(centro_led.y) - (b_t[4] - b_t[1]) / 2.0
-            t.pos_montagem_info = {"origem_montada_mm": [round(tx, 2), round(ty, 2), round(z_cursor, 2)]}
-            torres_pos.append(t.solido_base.translate([tx, ty, z_cursor]))
+            sol_t_pos = t.solido_base.translate([tx, ty, z_cursor])
+            if not cobertura_real.is_empty():
+                sol_t_pos = sol_t_pos - _expandir_3d_sutil(cobertura_real, 0.2)
+            if not casca_real.is_empty():
+                sol_t_pos = sol_t_pos - _expandir_3d_sutil(casca_real, 0.15)
+            if not sol_t_pos.is_empty() and sol_t_pos.volume() >= 20.0:
+                b_orig = sol_t_pos.bounding_box()
+                t.pos_montagem_info = {"origem_montada_mm": [round(float(b_orig[0]), 2), round(float(b_orig[1]), 2), round(float(b_orig[2]), 2)]}
+                t_norm, _ = normalizar_peca_na_origem(sol_t_pos)
+                t.solido_base = t_norm
+                bn = t_norm.bounding_box()
+                t.dimensoes_mm = (round(float(bn[3] - bn[0]), 2), round(float(bn[4] - bn[1]), 2), round(float(bn[5] - bn[2]), 2))
+                t.volume_cm3 = round(float(t_norm.volume()) / 1000.0, 2)
+                torres_pos.append(sol_t_pos)
+                torres_limpas.append(t)
             z_cursor += float(b_t[5] - b_t[2])
-        montagem_3d_real["torre_led"] = (
-            mf.Manifold.batch_boolean(torres_pos, mf.OpType.Add) if len(torres_pos) > 1 else torres_pos[0]
-        )
-    todas_pecas.extend(torres)
+        if torres_pos:
+            montagem_3d_real["torre_led"] = (
+                mf.Manifold.batch_boolean(torres_pos, mf.OpType.Add) if len(torres_pos) > 1 else torres_pos[0]
+            )
+        todas_pecas.extend(torres_limpas)
 
     dim_cm = (
         round((lx_m * fator_mm) / 10.0, 1),
