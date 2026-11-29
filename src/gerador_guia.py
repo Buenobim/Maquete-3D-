@@ -16,6 +16,7 @@ PARA QUE SERVE:
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 
 from src.config import ConfigMaquete, obter_configuracao_padrao
@@ -136,12 +137,338 @@ def _imagem_para_base64(caminho: Path | None) -> str | None:
 # imagens abrem perfeitamente no celular ou computador dele sem nada quebrar!
 
 
+def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str]:
+    """
+    Gera o HTML + JavaScript WebGL 100% offline para girar a maquete em 360°,
+    arrastar o slider de Explosão Total (0% a 100%), animar a montagem, acender
+    o LED no Modo Noite e ligar/desligar peças individuais (como abrir o telhado!).
+    """
+    if not dados_webgl or not dados_webgl.get("pecas"):
+        return "", ""
+
+    json_dados = json.dumps(dados_webgl, ensure_ascii=False)
+
+    secao_html = """
+    <section class="section" id="secao-3d-interativo">
+      <div class="section-tag">Experiência Interativa 3D (Arraste para Girar • Scroll para Zoom)</div>
+      <h2>Explore o Modelo 3D Real e Exploda Todas as Peças Ao Vivo</h2>
+      <p class="section-desc">
+        Este é o <strong>modelo 3D verdadeiro das peças de impressão</strong> rodando em tempo real.
+        Arraste o controle abaixo para <strong>explodir todas as peças</strong>, clique em <strong>Modo Noite (LED)</strong>
+        ou desligue a <strong>Cobertura</strong> nos botões abaixo para espiar a Torre de LED por dentro!
+      </p>
+      <div class="viewer3d-wrap">
+        <div class="viewer3d-toolbar">
+          <div class="slider-box">
+            <label for="slider-explode">Explodir Peças: <strong id="lbl-explode">35%</strong></label>
+            <input id="slider-explode" type="range" min="0" max="100" value="35" step="1">
+          </div>
+          <button class="vbtn accent" id="btn-animar" onclick="toggleAnimacao()">▶ Animar Explosão</button>
+          <button class="vbtn" id="btn-noite" onclick="toggleNoite()">🌙 Modo Noite (LED)</button>
+          <button class="vbtn" id="btn-cores" onclick="toggleCores()">🎨 Branco Arquitetônico</button>
+          <button class="vbtn" onclick="resetCamera()">⟲ Resetar Câmera</button>
+        </div>
+        <canvas id="canvas-3d"></canvas>
+        <div class="viewer3d-chips" id="chips-pecas"></div>
+      </div>
+    </section>
+    """
+
+    script_js = f"""
+  <script>
+    (function iniciarVisualizador3D() {{
+      const DADOS_3D = {json_dados};
+      const canvas = document.getElementById('canvas-3d');
+      if (!canvas) return;
+      const gl = canvas.getContext('webgl', {{ antialias: true, alpha: false, preserveDrawingBuffer: true }});
+      if (!gl) {{
+        canvas.outerHTML = '<div style="padding:24px;color:#94a3b8;text-align:center;">Seu navegador não ativou WebGL — use as imagens em alta resolução abaixo ou abra o arquivo maquete_explodida_3d.stl.</div>';
+        return;
+      }}
+
+      const vsSrc = `
+        attribute vec3 aPos;
+        attribute vec3 aNrm;
+        uniform mat4 uMVP;
+        uniform vec3 uOffset;
+        varying vec3 vNrm;
+        void main() {{
+          vNrm = aNrm;
+          gl_Position = uMVP * vec4(aPos + uOffset, 1.0);
+        }}
+      `;
+      const fsSrc = `
+        precision mediump float;
+        varying vec3 vNrm;
+        uniform vec3 uColor;
+        uniform float uEmissive;
+        void main() {{
+          vec3 n = normalize(vNrm);
+          vec3 l1 = normalize(vec3(0.45, -0.60, 0.72));
+          vec3 l2 = normalize(vec3(-0.55, 0.45, 0.50));
+          float diff = 0.44 + 0.44 * abs(dot(n, l1)) + 0.14 * abs(dot(n, l2));
+          float lit = mix(clamp(diff, 0.32, 1.0), 1.0, uEmissive);
+          gl_FragColor = vec4(uColor * lit, 1.0);
+        }}
+      `;
+
+      function compilar(type, src) {{
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src);
+        gl.compileShader(s);
+        return s;
+      }}
+      const prog = gl.createProgram();
+      gl.attachShader(prog, compilar(gl.VERTEX_SHADER, vsSrc));
+      gl.attachShader(prog, compilar(gl.FRAGMENT_SHADER, fsSrc));
+      gl.linkProgram(prog);
+      gl.useProgram(prog);
+
+      const locPos = gl.getAttribLocation(prog, 'aPos');
+      const locNrm = gl.getAttribLocation(prog, 'aNrm');
+      const locMVP = gl.getUniformLocation(prog, 'uMVP');
+      const locOff = gl.getUniformLocation(prog, 'uOffset');
+      const locCol = gl.getUniformLocation(prog, 'uColor');
+      const locEmi = gl.getUniformLocation(prog, 'uEmissive');
+
+      function b64ParaF32(b64) {{
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Float32Array(bytes.buffer);
+      }}
+
+      const buffersPecas = DADOS_3D.pecas.map(p => {{
+        const bufP = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, bufP);
+        gl.bufferData(gl.ARRAY_BUFFER, b64ParaF32(p.pos_b64), gl.STATIC_DRAW);
+
+        const bufN = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, bufN);
+        gl.bufferData(gl.ARRAY_BUFFER, b64ParaF32(p.nrm_b64), gl.STATIC_DRAW);
+
+        return {{
+          codigo: p.codigo,
+          categoria: p.categoria,
+          dimensoes: p.dimensoes,
+          corCat: p.cor_cat,
+          explode: p.explode,
+          numVerts: p.num_verts,
+          bufP, bufN,
+          visivel: true
+        }};
+      }});
+
+      // Cria botões clicáveis para ligar/desligar cada peça no 3D!
+      const chipsDiv = document.getElementById('chips-pecas');
+      buffersPecas.forEach((bp, idx) => {{
+        const btn = document.createElement('button');
+        btn.className = 'chip ativo';
+        btn.title = bp.dimensoes + ' — Clique para ocultar/mostrar';
+        btn.innerHTML = '<span class="dot" style="background:rgb(' +
+          Math.round(bp.corCat[0]*255) + ',' + Math.round(bp.corCat[1]*255) + ',' + Math.round(bp.corCat[2]*255) +
+          ')"></span>' + bp.codigo;
+        btn.onclick = () => {{
+          bp.visivel = !bp.visivel;
+          btn.classList.toggle('ativo', bp.visivel);
+          desenhar();
+        }};
+        chipsDiv.appendChild(btn);
+      }});
+
+      // Estado da câmera orbital e controles
+      let azim = -0.92;
+      let elev = 0.44;
+      let dist = DADOS_3D.raio * 3.1;
+      let explodeFator = 0.35;
+      let modoNoite = false;
+      let modoBranco = false;
+      let animando = false;
+      let animDir = 1;
+
+      function mat4Mul(a, b) {{
+        const o = new Float32Array(16);
+        for (let c = 0; c < 4; c++) {{
+          for (let r = 0; r < 4; r++) {{
+            o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+          }}
+        }}
+        return o;
+      }}
+
+      function mat4Perspective(fovRad, aspect, near, far) {{
+        const f = 1.0 / Math.tan(fovRad / 2);
+        const nf = 1 / (near - far);
+        return new Float32Array([
+          f/aspect, 0, 0, 0,
+          0, f, 0, 0,
+          0, 0, (far+near)*nf, -1,
+          0, 0, 2*far*near*nf, 0
+        ]);
+      }}
+
+      function mat4LookAt(eye, target, up) {{
+        let zx = eye[0]-target[0], zy = eye[1]-target[1], zz = eye[2]-target[2];
+        let rl = 1 / Math.hypot(zx, zy, zz); zx *= rl; zy *= rl; zz *= rl;
+        let xx = up[1]*zz - up[2]*zy, xy = up[2]*zx - up[0]*zz, xz = up[0]*zy - up[1]*zx;
+        rl = 1 / Math.hypot(xx, xy, xz); xx *= rl; xy *= rl; xz *= rl;
+        let yx = zy*xz - zz*xy, yy = zz*xx - zx*xz, yz = zx*xy - zy*xx;
+        return new Float32Array([
+          xx, yx, zx, 0,
+          xy, yy, zy, 0,
+          xz, yz, zz, 0,
+          -(xx*eye[0]+xy*eye[1]+xz*eye[2]),
+          -(yx*eye[0]+yy*eye[1]+yz*eye[2]),
+          -(zx*eye[0]+zy*eye[1]+zz*eye[2]),
+          1
+        ]);
+      }}
+
+      function redimensionar() {{
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = canvas.clientWidth;
+        const h = canvas.clientHeight;
+        if (canvas.width !== Math.round(w*dpr) || canvas.height !== Math.round(h*dpr)) {{
+          canvas.width = Math.round(w*dpr);
+          canvas.height = Math.round(h*dpr);
+        }}
+        gl.viewport(0, 0, canvas.width, canvas.height);
+      }}
+
+      function desenhar() {{
+        redimensionar();
+        if (modoNoite) gl.clearColor(0.035, 0.055, 0.11, 1.0);
+        else gl.clearColor(0.92, 0.945, 0.975, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.DEPTH_TEST);
+
+        const ex = dist * Math.cos(elev) * Math.cos(azim);
+        const ey = dist * Math.cos(elev) * Math.sin(azim);
+        const ez = dist * Math.sin(elev);
+        const proj = mat4Perspective(0.62, canvas.width / Math.max(canvas.height, 1), 1.0, DADOS_3D.raio * 30.0);
+        const view = mat4LookAt([ex, ey, ez], [0, 0, DADOS_3D.raio * 0.12 * explodeFator], [0, 0, 1]);
+        const mvp = mat4Mul(proj, view);
+        gl.uniformMatrix4fv(locMVP, false, mvp);
+
+        gl.enableVertexAttribArray(locPos);
+        gl.enableVertexAttribArray(locNrm);
+
+        for (const bp of buffersPecas) {{
+          if (!bp.visivel) continue;
+          // Oculta vidros-LED quando estiver explodido (>15%) para mostrar os vãos abertos limpos!
+          if (bp.categoria === 'vidro' && explodeFator > 0.15) continue;
+
+          gl.bindBuffer(gl.ARRAY_BUFFER, bp.bufP);
+          gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
+          gl.bindBuffer(gl.ARRAY_BUFFER, bp.bufN);
+          gl.vertexAttribPointer(locNrm, 3, gl.FLOAT, false, 0, 0);
+
+          gl.uniform3f(locOff, bp.explode[0]*explodeFator, bp.explode[1]*explodeFator, bp.explode[2]*explodeFator);
+
+          let cor = bp.corCat;
+          let emi = 0.0;
+          if (bp.categoria === 'vidro') {{
+            cor = modoNoite ? [1.0, 0.85, 0.34] : [0.18, 0.22, 0.29];
+            emi = modoNoite ? 0.95 : 0.15;
+          }} else if (bp.categoria === 'claraboia' && modoNoite) {{
+            cor = [1.0, 0.86, 0.38];
+            emi = 0.85;
+          }} else if (modoNoite) {{
+            cor = [bp.corCat[0]*0.34, bp.corCat[1]*0.36, bp.corCat[2]*0.42];
+          }} else if (modoBranco) {{
+            cor = bp.categoria === 'base' ? [0.87, 0.89, 0.92] : (bp.categoria === 'led' ? [0.98, 0.56, 0.24] : [0.97, 0.97, 0.96]);
+          }}
+          gl.uniform3f(locCol, cor[0], cor[1], cor[2]);
+          gl.uniform1f(locEmi, emi);
+          gl.drawArrays(gl.TRIANGLES, 0, bp.numVerts);
+        }}
+      }}
+
+      // Interação Mouse + Touch (girar 360° e zoom)
+      let arrastando = false, lastX = 0, lastY = 0;
+      canvas.addEventListener('pointerdown', e => {{
+        arrastando = true; lastX = e.clientX; lastY = e.clientY;
+        canvas.setPointerCapture(e.pointerId);
+      }});
+      canvas.addEventListener('pointermove', e => {{
+        if (!arrastando) return;
+        const dx = e.clientX - lastX, dy = e.clientY - lastY;
+        lastX = e.clientX; lastY = e.clientY;
+        azim -= dx * 0.008;
+        elev = Math.max(-0.25, Math.min(1.45, elev + dy * 0.008));
+        desenhar();
+      }});
+      canvas.addEventListener('pointerup', () => {{ arrastando = false; }});
+      canvas.addEventListener('wheel', e => {{
+        e.preventDefault();
+        dist = Math.max(DADOS_3D.raio * 1.1, Math.min(DADOS_3D.raio * 8.0, dist * (1 + e.deltaY * 0.001)));
+        desenhar();
+      }}, {{ passive: false }});
+
+      const slider = document.getElementById('slider-explode');
+      const lbl = document.getElementById('lbl-explode');
+      slider.addEventListener('input', () => {{
+        animando = false;
+        document.getElementById('btn-animar').textContent = '▶ Animar Explosão';
+        explodeFator = parseFloat(slider.value) / 100.0;
+        lbl.textContent = slider.value + '%';
+        desenhar();
+      }});
+
+      window.toggleNoite = () => {{
+        modoNoite = !modoNoite;
+        document.getElementById('btn-noite').textContent = modoNoite ? '☀ Modo Dia' : '🌙 Modo Noite (LED)';
+        desenhar();
+      }};
+      window.toggleCores = () => {{
+        modoBranco = !modoBranco;
+        document.getElementById('btn-cores').textContent = modoBranco ? '🎨 Cores por Peça' : '🎨 Branco Arquitetônico';
+        desenhar();
+      }};
+      window.resetCamera = () => {{
+        azim = -0.92; elev = 0.44; dist = DADOS_3D.raio * 3.1;
+        desenhar();
+      }};
+      window.toggleAnimacao = () => {{
+        animando = !animando;
+        document.getElementById('btn-animar').textContent = animando ? '⏸ Pausar Animação' : '▶ Animar Explosão';
+        if (animando) loopAnim();
+      }};
+
+      function loopAnim() {{
+        if (!animando) return;
+        explodeFator += 0.008 * animDir;
+        if (explodeFator >= 1.0) {{ explodeFator = 1.0; animDir = -1; }}
+        if (explodeFator <= 0.0) {{ explodeFator = 0.0; animDir = 1; }}
+        azim += 0.004;
+        const pct = Math.round(explodeFator * 100);
+        slider.value = pct;
+        lbl.textContent = pct + '%';
+        desenhar();
+        requestAnimationFrame(loopAnim);
+      }}
+
+      window.addEventListener('resize', desenhar);
+      desenhar();
+    }})();
+  </script>
+    """
+    return secao_html, script_js
+
+
+# Explicação simples da função acima:
+# Constrói um visualizador 3D interativo em WebGL (acelerado pela placa de vídeo,
+# 100% offline!) onde o cliente gira a maquete com o mouse, arrasta a barra para
+# explodir TODAS as peças ao vivo, acende o LED e liga/desliga qualquer peça!
+
+
 def gerar_apresentacao_comercial_html(
     projeto: ProjetoMaquetePronto,
     resumo_exportacao: dict,
     imagens: dict[str, Path | None],
     caminho_html: Path,
     nome_exibicao: str | None = None,
+    dados_webgl: dict | None = None,
 ) -> Path:
     """
     Gera uma apresentação comercial de alto impacto em HTML auto-contido (pronta
@@ -162,6 +489,7 @@ def gerar_apresentacao_comercial_html(
     img_catalogo = _imagem_para_base64(imagens.get("preview_catalogo_pecas"))
     img_envoltoria = _imagem_para_base64(imagens.get("preview_envoltoria"))
     img_mesas = _imagem_para_base64(imagens.get("preview_mesas_a1"))
+    secao_3d_html, script_3d_js = _montar_bloco_visualizador_webgl(dados_webgl)
 
     bloco_capa = ""
     if img_capa:
@@ -264,6 +592,41 @@ def gerar_apresentacao_comercial_html(
     }}
     .frame.dark {{ background: #0f172a; }}
     .frame img {{ width: 100%; border-radius: 10px; display: block; cursor: zoom-in; }}
+
+    /* Visualizador 3D Interativo WebGL */
+    .viewer3d-wrap {{
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 18px; overflow: hidden; box-shadow: 0 22px 55px rgba(0, 0, 0, 0.45);
+    }}
+    .viewer3d-toolbar {{
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 14px 18px; background: #0f172a; border-bottom: 1px solid var(--border);
+    }}
+    .slider-box {{
+      display: flex; align-items: center; gap: 10px; flex: 1 1 240px;
+      font-size: 0.88rem; color: #e2e8f0;
+    }}
+    .slider-box input[type="range"] {{ flex: 1; accent-color: var(--accent); cursor: pointer; }}
+    .vbtn {{
+      background: #1e293b; color: #f8fafc; border: 1px solid var(--border);
+      padding: 8px 14px; border-radius: 999px; font-size: 0.82rem; font-weight: 700; cursor: pointer;
+    }}
+    .vbtn:hover {{ background: #334155; }}
+    .vbtn.accent {{ background: var(--accent); color: #0b1120; border-color: var(--accent); }}
+    #canvas-3d {{ width: 100%; height: 520px; display: block; cursor: grab; touch-action: none; }}
+    #canvas-3d:active {{ cursor: grabbing; }}
+    .viewer3d-chips {{
+      display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 18px;
+      background: #0f172a; border-top: 1px solid var(--border);
+    }}
+    .chip {{
+      display: inline-flex; align-items: center; gap: 6px;
+      background: #1e293b; color: #64748b; border: 1px solid var(--border);
+      border-radius: 999px; padding: 5px 11px; font-size: 0.78rem; font-weight: 700; cursor: pointer;
+      opacity: 0.55;
+    }}
+    .chip.ativo {{ color: #f8fafc; opacity: 1; border-color: rgba(245, 158, 11, 0.5); }}
+    .chip .dot {{ width: 9px; height: 9px; border-radius: 50%; display: inline-block; }}
 
     .options {{
       display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 18px; margin-top: 18px;
@@ -371,6 +734,8 @@ def gerar_apresentacao_comercial_html(
         </div>
       </div>
     </section>
+
+    {secao_3d_html}
 
     <section class="section">
       <div class="section-tag">Geometria 100% Real do Projeto</div>
@@ -483,6 +848,7 @@ def gerar_apresentacao_comercial_html(
     }}
     document.addEventListener('keydown', function(e) {{ if (e.key === 'Escape') fecharZoom(); }});
   </script>
+  {script_3d_js}
 </body>
 </html>
 """

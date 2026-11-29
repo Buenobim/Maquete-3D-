@@ -133,3 +133,21 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * Dimensões finais: **`24,3 × 20,2 × 11,8 cm`**.
    * Resultado: **`7` peças 3D reais** (`CASCA-A/B` com toda a grade da fachada cortina, `MARQ-01` pergolado ripado separado sem suporte, `COB` telhado inclinado removível, `BASE-A/B` oca com encaixe dovetail e `TORRE-LED-1`), **`5` mesas `.3mf`** na Bambu Lab A1, apenas **`~349 g` de PLA**, **`110` cortes de acetato**, **0 peças inválidas**, **0 peças fora da mesa**.
    * Todos os `5/5` testes automatizados continuaram passando.
+
+---
+
+## 29/11/2026 — Visualizador 3D Interativo WebGL + Explosão Total de Todas as Peças (`v2.1`)
+
+### O que foi feito
+1. **Posição 3D montada individual (`src/engenharia_maquete.py`):**
+   * Cada peça fatiada (`CASCA-A/B/C`, `BASE-A/B/...`, `MARQ-xx`, `CLARA-xx`, `COB-xx`, `TORRE-LED-1`) agora preserva suas coordenadas exatas de montagem (`origem_montada_mm`).
+2. **Explosão Total 3D + Arquivos `.stl` Montado e Explodido (`src/visualizador.py`):**
+   * Criadas `calcular_explosao_todas_pecas`, `exportar_3d_montado_e_explodido` e `gerar_vista_explodida_total_png`:
+     * Exporta `maquete_montada_3d.stl` e `maquete_explodida_3d.stl` (todas as peças separadas em X, Y e Z, pronto para abrir no Windows 3D Viewer ou Bambu Studio!).
+     * Atualiza `preview_vista_explodida.png` mostrando todas as peças individuais separadas e etiquetadas com seu código.
+3. **Visualizador 3D Interativo WebGL 100% Offline na Apresentação (`src/gerador_guia.py`):**
+   * Embutido dentro de `APRESENTACAO_CLIENTE.html` um visualizador WebGL acelerado por GPU sem nenhuma dependência externa (funciona offline no PC e celular!):
+     * Arrastar para girar 360° e scroll para zoom;
+     * Slider **"Explodir Peças (0% → 100%)"** + botão **"Animar Explosão"**;
+     * Botão **"Modo Noite (LED)"**, **"Branco Arquitetônico / Cores por Peça"** e chips individuais para ocultar/mostrar qualquer peça (ex: abrir a cobertura para espiar a torre de LED por dentro!).
+4. **Atualizados os dois projetos reais:** `saida/wellness_1_100/` e `saida/madalosso_1_150/`.

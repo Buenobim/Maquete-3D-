@@ -990,6 +990,8 @@ def gerar_pecas_maquete_3d_real(
         for idx, parte in enumerate(partes):
             suf = f"-{chr(65 + idx)}" if len(partes) > 1 else ""
             cod = f"{prefixo}{suf}"
+            b_orig = parte.bounding_box()
+            origem_montada = [round(float(b_orig[0]), 2), round(float(b_orig[1]), 2), round(float(b_orig[2]), 2)]
             parte_norm, _ = normalizar_peca_na_origem(parte)
             b = parte_norm.bounding_box()
             dims = (round(float(b[3] - b[0]), 2), round(float(b[4] - b[1]), 2), round(float(b[5] - b[2]), 2))
@@ -1003,6 +1005,7 @@ def gerar_pecas_maquete_3d_real(
                     solido_base=parte_norm,
                     dimensoes_mm=dims,
                     volume_cm3=round(float(parte_norm.volume()) / 1000.0, 2),
+                    pos_montagem_info={"origem_montada_mm": origem_montada},
                 )
             )
 
@@ -1101,13 +1104,21 @@ def gerar_pecas_maquete_3d_real(
     # 6. TORRE CENTRAL DE LED (enrola fita LED em espiral iluminando todas as janelas e claraboias!)
     alt_interna_mm = max(25.0, (lz_m * fator_mm) * 0.72)
     torres = construir_torre_led(alt_interna_mm, cfg_maq)
-    todas_pecas.extend(torres)
     if torres:
-        # Posiciona a torre virtualmente no centro do prédio para a vista explodida
-        b_t = torres[0].solido_base.bounding_box()
-        tx = float(centro_led.x) - (b_t[3] - b_t[0]) / 2.0
-        ty = float(centro_led.y) - (b_t[4] - b_t[1]) / 2.0
-        montagem_3d_real["torre_led"] = torres[0].solido_base.translate([tx, ty, 0.0])
+        # Posiciona cada módulo da torre virtualmente empilhado no centro do prédio para o 3D montado e explodido
+        z_cursor = 0.0
+        torres_pos = []
+        for t in torres:
+            b_t = t.solido_base.bounding_box()
+            tx = float(centro_led.x) - (b_t[3] - b_t[0]) / 2.0
+            ty = float(centro_led.y) - (b_t[4] - b_t[1]) / 2.0
+            t.pos_montagem_info = {"origem_montada_mm": [round(tx, 2), round(ty, 2), round(z_cursor, 2)]}
+            torres_pos.append(t.solido_base.translate([tx, ty, z_cursor]))
+            z_cursor += float(b_t[5] - b_t[2])
+        montagem_3d_real["torre_led"] = (
+            mf.Manifold.batch_boolean(torres_pos, mf.OpType.Add) if len(torres_pos) > 1 else torres_pos[0]
+        )
+    todas_pecas.extend(torres)
 
     dim_cm = (
         round((lx_m * fator_mm) / 10.0, 1),

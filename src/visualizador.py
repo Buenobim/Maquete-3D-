@@ -23,8 +23,10 @@ PARA QUE SERVE:
 
 from __future__ import annotations
 
+import base64
 import math
 from pathlib import Path
+import trimesh
 
 import matplotlib
 matplotlib.use("Agg")
@@ -895,3 +897,311 @@ def gerar_vista_explodida_3d_real(projeto, caminho_png: Path) -> Path:
 # Explicação simples da função acima:
 # Desmonta o prédio 3D REAL no ar em 5 camadas com setas explicativas para o
 # cliente enxergar toda a engenharia de marquises, LED e manutenção fácil!
+
+
+# ==============================================================================
+# EVOLUÇÃO v2.1 — EXPLOSÃO TOTAL DE TODAS AS PEÇAS + ARQUIVOS 3D + WEBGL INTERATIVO
+# ==============================================================================
+
+
+def calcular_explosao_todas_pecas(projeto) -> list[dict]:
+    """
+    Calcula, para CADA peça individual da maquete (CASCA-A, CASCA-B, BASE-A,
+    MARQ-01, COB, CLARA-01, TORRE-LED-1...), a sua posição 3D montada exata e
+    o vetor de afastamento 3D (X, Y, Z) quando o usuário "explode tudo".
+    """
+    pecas_com_pos = [
+        p for p in projeto.pecas
+        if isinstance(p.pos_montagem_info, dict) and "origem_montada_mm" in p.pos_montagem_info
+    ]
+    if not pecas_com_pos:
+        return []
+
+    # Descobre o centro geométrico e o tamanho total do conjunto montado
+    centros = []
+    min_all = np.array([1e9, 1e9, 1e9], dtype=np.float64)
+    max_all = np.array([-1e9, -1e9, -1e9], dtype=np.float64)
+
+    for p in pecas_com_pos:
+        ox, oy, oz = p.pos_montagem_info["origem_montada_mm"]
+        lx, ly, lz = p.dimensoes_mm
+        p_min = np.array([ox, oy, oz], dtype=np.float64)
+        p_max = np.array([ox + lx, oy + ly, oz + lz], dtype=np.float64)
+        min_all = np.minimum(min_all, p_min)
+        max_all = np.maximum(max_all, p_max)
+        centros.append((p_min + p_max) / 2.0)
+
+    centro_geral = (min_all + max_all) / 2.0
+    ext_geral = np.maximum(max_all - min_all, 10.0)
+    alt_ref = max(float(ext_geral[2]), 65.0)
+
+    # Deslocamento vertical (Z) organizado por família + espalhamento radial (X, Y) nos cortes!
+    dz_por_cat = {
+        "base": -alt_ref * 0.72,
+        "fachada": 0.0,
+        "led": alt_ref * 0.55,
+        "marquise": alt_ref * 0.85,
+        "cobertura": alt_ref * 1.45,
+        "claraboia": alt_ref * 2.10,
+        "anel": alt_ref * 0.35,
+    }
+    fator_xy_por_cat = {
+        "base": 0.38,
+        "fachada": 0.42,
+        "led": 0.0,
+        "marquise": 0.55,
+        "cobertura": 0.36,
+        "claraboia": 0.35,
+        "anel": 0.35,
+    }
+
+    plano: list[dict] = []
+    for p, centro_p in zip(pecas_com_pos, centros):
+        ox, oy, oz = p.pos_montagem_info["origem_montada_mm"]
+        f_xy = fator_xy_por_cat.get(p.categoria, 0.35)
+        dx = float((centro_p[0] - centro_geral[0]) * f_xy)
+        dy = float((centro_p[1] - centro_geral[1]) * f_xy)
+        dz = float(dz_por_cat.get(p.categoria, 0.0))
+
+        plano.append(
+            {
+                "peca": p,
+                "origem_montada": (float(ox), float(oy), float(oz)),
+                "vetor_explosao": (round(dx, 2), round(dy, 2), round(dz, 2)),
+                "centro_geral": tuple(round(float(v), 2) for v in centro_geral),
+            }
+        )
+
+    return plano
+
+
+# Explicação simples da função acima:
+# Calcula para onde cada pecinha da maquete vai "voar" suavemente na vista
+# explodida: a base desce e abre em peças, a casca se separa nos encaixes, a
+# torre do LED aparece no meio, as marquises avançam e o telhado/claraboias sobem!
+
+
+def _malha_para_buffer_webgl(malha: trimesh.Trimesh) -> tuple[str, str, int]:
+    """
+    Converte os triângulos de uma malha em arrays planos (posição + normal por
+    vértice em Float32 Base64) prontos para desenhar a 60 FPS direto no WebGL!
+    """
+    verts = np.asarray(malha.vertices, dtype=np.float32)
+    faces = np.asarray(malha.faces, dtype=np.int32)
+    normais_face = np.asarray(malha.face_normals, dtype=np.float32)
+
+    # Desdobra para flat shading super nítido (cada triângulo arquitetônico com quina viva!)
+    pos_flat = verts[faces].reshape(-1, 3).astype(np.float32)
+    nrm_flat = np.repeat(normais_face, 3, axis=0).astype(np.float32)
+
+    pos_b64 = base64.b64encode(pos_flat.tobytes()).decode("ascii")
+    nrm_b64 = base64.b64encode(nrm_flat.tobytes()).decode("ascii")
+    return pos_b64, nrm_b64, int(len(pos_flat))
+
+
+# Explicação simples da função acima:
+# Empacota cada peça 3D em formato super leve e rápido que a placa de vídeo do
+# navegador consegue girar em tempo real (sem travar e sem precisar de internet!).
+
+
+def exportar_3d_montado_e_explodido(projeto, pasta_saida: Path) -> dict:
+    """
+    Gera três entregas poderosas a partir das peças 3D reais:
+    1) 'maquete_montada_3d.stl': toda a maquete montada em um único arquivo 3D;
+    2) 'maquete_explodida_3d.stl': TODAS as peças individuais explodidas em 3D
+       (pronto para abrir no Visualizador 3D do Windows ou no Bambu Studio!);
+    3) 'dados_webgl': pacote leve para o visualizador 3D interativo no HTML!
+    """
+    pasta_saida = Path(pasta_saida)
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+    plano = calcular_explosao_todas_pecas(projeto)
+    if not plano:
+        return {}
+
+    rgb_cat = {
+        "fachada": [0.94, 0.95, 0.97],
+        "marquise": [0.56, 0.84, 0.98],
+        "claraboia": [0.99, 0.88, 0.36],
+        "cobertura": [0.85, 0.76, 0.98],
+        "base": [0.96, 0.84, 0.48],
+        "led": [0.98, 0.56, 0.24],
+        "anel": [0.72, 0.95, 0.80],
+    }
+
+    malhas_montadas = []
+    malhas_explodidas = []
+    pecas_webgl = []
+    cx, cy, cz = plano[0]["centro_geral"]
+
+    for item in plano:
+        p = item["peca"]
+        ox, oy, oz = item["origem_montada"]
+        dx, dy, dz = item["vetor_explosao"]
+
+        sol_montado = p.solido_base.translate([ox, oy, oz])
+        sol_explodido = sol_montado.translate([dx, dy, dz])
+
+        m_mont = manifold_para_trimesh(sol_montado)
+        m_expl = manifold_para_trimesh(sol_explodido)
+        malhas_montadas.append(m_mont)
+        malhas_explodidas.append(m_expl)
+
+        # Para o WebGL, centraliza na origem (0,0,0) para a câmera orbitar bem no meio da maquete!
+        m_web = m_mont.copy()
+        m_web.apply_translation([-cx, -cy, -cz])
+        pos_b64, nrm_b64, n_verts = _malha_para_buffer_webgl(m_web)
+
+        lx, ly, lz = p.dimensoes_mm
+        pecas_webgl.append(
+            {
+                "codigo": p.codigo,
+                "categoria": p.categoria,
+                "descricao": p.descricao,
+                "dimensoes": f"{lx:.0f} × {ly:.0f} × {lz:.1f} mm",
+                "cor_cat": rgb_cat.get(p.categoria, [0.9, 0.9, 0.9]),
+                "explode": [dx, dy, dz],
+                "pos_b64": pos_b64,
+                "nrm_b64": nrm_b64,
+                "num_verts": n_verts,
+            }
+        )
+
+    # Inclui também os vidros/janelas reais como camada luminosa (LED quente no Modo Noite!)
+    jan_v, jan_f = _caixas_janelas_para_malha(getattr(projeto, "janelas_3d_mm", []))
+    if len(jan_v) >= 3 and len(jan_f) >= 1:
+        m_jan = trimesh.Trimesh(vertices=jan_v - np.array([cx, cy, cz]), faces=jan_f, process=False)
+        pos_b64, nrm_b64, n_verts = _malha_para_buffer_webgl(m_jan)
+        pecas_webgl.append(
+            {
+                "codigo": "VIDROS-LED",
+                "categoria": "vidro",
+                "descricao": "Acetato fosco iluminado pelo LED interno",
+                "dimensoes": f"{len(projeto.cortes_acetato)} aberturas",
+                "cor_cat": [0.18, 0.22, 0.28],
+                "explode": [0.0, 0.0, 0.0],
+                "pos_b64": pos_b64,
+                "nrm_b64": nrm_b64,
+                "num_verts": n_verts,
+            }
+        )
+
+    arq_montado = pasta_saida / "maquete_montada_3d.stl"
+    arq_explodido = pasta_saida / "maquete_explodida_3d.stl"
+
+    cena_mont = trimesh.util.concatenate(malhas_montadas)
+    cena_expl = trimesh.util.concatenate(malhas_explodidas)
+    cena_mont.export(arq_montado)
+    cena_expl.export(arq_explodido)
+
+    raio_cena = float(np.linalg.norm(cena_mont.extents) * 0.55)
+
+    return {
+        "stl_montado": arq_montado,
+        "stl_explodido": arq_explodido,
+        "dados_webgl": {
+            "raio": round(max(raio_cena, 50.0), 2),
+            "pecas": pecas_webgl,
+        },
+    }
+
+
+# Explicação simples da função acima:
+# Salva a maquete inteira em 3D montada (.stl), a maquete inteira com TODAS as
+# peças explodidas (.stl) e prepara o pacote 3D para girar ao vivo no navegador!
+
+
+def gerar_vista_explodida_total_png(projeto, caminho_png: Path) -> Path:
+    """
+    Gera a imagem PNG de Vista Explodida TOTAL mostrando CADA peça individual
+    separada em X, Y e Z (CASCA-A, CASCA-B, BASE-A, BASE-B, MARQ-01, COB, TORRE-LED...)
+    com legenda limpa e código de cada peça!
+    """
+    plano = calcular_explosao_todas_pecas(projeto)
+    if not plano:
+        return gerar_vista_explodida_3d_real(projeto, caminho_png)
+
+    rgb_cat = {
+        "fachada": (0.91, 0.94, 0.98),
+        "marquise": (0.56, 0.84, 0.98),
+        "claraboia": (0.99, 0.89, 0.38),
+        "cobertura": (0.85, 0.76, 0.98),
+        "base": (0.97, 0.84, 0.46),
+        "led": (0.98, 0.56, 0.24),
+        "anel": (0.72, 0.95, 0.80),
+    }
+
+    fig, ax = plt.subplots(figsize=(15.5, 9.5), dpi=170)
+    fig.patch.set_facecolor("#ffffff")
+    ax.set_facecolor("#f8fafc")
+
+    itens_render = []
+    rotulos_pecas = []
+    cats_presentes = set()
+
+    for item in plano:
+        p = item["peca"]
+        cats_presentes.add(p.categoria)
+        ox, oy, oz = item["origem_montada"]
+        dx, dy, dz = item["vetor_explosao"]
+        sol_exp = p.solido_base.translate([ox + dx, oy + dy, oz + dz])
+        m = manifold_para_trimesh(sol_exp)
+        v = np.asarray(m.vertices, dtype=np.float64)
+        f = np.asarray(m.faces, dtype=np.int32)
+        itens_render.append((v, f, rgb_cat.get(p.categoria, (0.9, 0.9, 0.9)), 0.04))
+
+        tris_uv, _, _, _ = _projetar_isometrica_e_ordenar(v, f, azim_graus=-52.0, elev_graus=25.0)
+        cu = float(np.mean(tris_uv[:, :, 0]))
+        cv = float(np.max(tris_uv[:, :, 1]))
+        _, cor_borda, _ = CORES_CATEGORIA.get(p.categoria, ("#cbd5e1", "#334155", "Peça"))
+        rotulos_pecas.append((cu, cv, p.codigo, cor_borda))
+
+    u0, u1, v0, v1 = _desenhar_malhas_sombreadas(ax, itens_render, azim_graus=-52.0, elev_graus=25.0)
+    larg_u = u1 - u0
+    alt_v = v1 - v0
+
+    # Escreve uma pequena etiqueta limpa sobre cada peça explodida
+    for cu, cv, cod, cor_txt in rotulos_pecas:
+        ax.text(
+            cu,
+            cv + alt_v * 0.012,
+            cod,
+            fontsize=7.5,
+            fontweight="bold",
+            color=cor_txt,
+            ha="center",
+            va="bottom",
+            bbox=dict(boxstyle="round,pad=0.18", facecolor="#ffffff", edgecolor=cor_txt, alpha=0.88, linewidth=0.8),
+        )
+
+    handles = [
+        patches.Patch(facecolor=cf, edgecolor=cb, label=rot)
+        for cat, (cf, cb, rot) in CORES_CATEGORIA.items()
+        if cat in cats_presentes
+    ]
+    ax.set_xlim(u0 - larg_u * 0.08, u1 + larg_u * 0.08)
+    ax.set_ylim(v0 - alt_v * 0.08, v1 + alt_v * 0.12)
+    ax.set_aspect("equal")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(False)
+
+    fig.suptitle(
+        f"Vista Explodida 3D TOTAL — Todas as {len(plano)} Peças Individuais Separadas",
+        fontsize=14.5,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.985,
+    )
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.948),
+               ncol=min(6, len(handles)), fontsize=9.5, frameon=True)
+
+    plt.tight_layout(rect=[0.01, 0.01, 0.99, 0.91])
+    plt.savefig(caminho_png, facecolor="#ffffff")
+    plt.close(fig)
+    return caminho_png
+
+
+# Explicação simples da função acima:
+# Desenha TODAS as peças da maquete explodidas ao mesmo tempo (separadas tanto
+# na altura quanto nos cortes laterais!), cada uma com sua etiqueta de código!

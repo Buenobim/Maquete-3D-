@@ -30,12 +30,13 @@ from src.extrator_envoltoria import extrair_envoltoria_ifc, extrair_modelo_3d_re
 from src.gerador_guia import gerar_apresentacao_comercial_html, gerar_guia_montagem
 from src.montador_bambu import exportar_projeto_bambu
 from src.visualizador import (
+    exportar_3d_montado_e_explodido,
     gerar_catalogo_todas_pecas,
     gerar_preview_3d_montada,
     gerar_preview_mesas_a1,
     gerar_render_3d_real_sombreado,
     gerar_vista_explodida_3d,
-    gerar_vista_explodida_3d_real,
+    gerar_vista_explodida_total_png,
 )
 
 
@@ -85,11 +86,13 @@ def executar_pipeline_completo(
     # Etapa 3: Valida malhas, organiza mesas da A1 e exporta .3mf + .stl
     resumo_exp = exportar_projeto_bambu(projeto, pasta_saida, cfg_a1)
 
-    # Etapa 4: Gera imagens de pré-visualização 3D reais, catálogo de peças, guia e apresentação comercial
+    # Etapa 4: Gera imagens de pré-visualização 3D reais, vista explodida total, STLs 3D montado/explodido, guia e HTML 3D!
     preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
+    extras_3d = {}
     if modo_3d_real and projeto.montagem_3d_real:
         preview_3d = gerar_render_3d_real_sombreado(projeto, pasta_saida / "preview_3d_montada.png")
-        preview_explodida = gerar_vista_explodida_3d_real(projeto, pasta_saida / "preview_vista_explodida.png")
+        preview_explodida = gerar_vista_explodida_total_png(projeto, pasta_saida / "preview_vista_explodida.png")
+        extras_3d = exportar_3d_montado_e_explodido(projeto, pasta_saida)
     else:
         preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
         preview_explodida = gerar_vista_explodida_3d(envoltoria, projeto.escala_denominador, pasta_saida / "preview_vista_explodida.png")
@@ -109,6 +112,7 @@ def executar_pipeline_completo(
             "preview_mesas_a1": preview_mesas,
         },
         caminho_html=pasta_saida / "APRESENTACAO_CLIENTE.html",
+        dados_webgl=extras_3d.get("dados_webgl"),
     )
 
     resumo_final = {
@@ -124,6 +128,8 @@ def executar_pipeline_completo(
         "pecas_fora_limite": resumo_exp["pecas_fora_limite"],
         "arquivos": {
             "apresentacao_cliente_html": str(apresentacao_html),
+            "stl_3d_montado": str(extras_3d["stl_montado"]) if "stl_montado" in extras_3d else None,
+            "stl_3d_explodido": str(extras_3d["stl_explodido"]) if "stl_explodido" in extras_3d else None,
             "preview_envoltoria": str(preview_env),
             "preview_3d_montada": str(preview_3d),
             "preview_vista_explodida": str(preview_explodida),
