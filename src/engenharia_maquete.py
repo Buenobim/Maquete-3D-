@@ -109,6 +109,7 @@ class ProjetoMaquetePronto:
     cortes_acetato: list[CorteAcetato] = field(default_factory=list)
     montagem_3d_real: dict[str, mf.Manifold] = field(default_factory=dict)
     janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = field(default_factory=list)
+    com_interior: bool = False
 
 
 # Explicação simples da classe acima:
@@ -1538,3 +1539,325 @@ def gerar_pecas_maquete_3d_real(
 # externas, platibandas em degrau, marquises, claraboias e cobertura), garante
 # espessura mínima imprimível de 2 mm, deixa o miolo 100% oco para o LED e divide
 # tudo com encaixes rabo-de-andorinha para caber perfeito na Bambu Lab A1!
+
+
+# ==============================================================================
+# EVOLUÇÃO v3.0 — MODO 2: ENGENHARIA DE PAVIMENTOS EMPILHÁVEIS COM INTERIOR
+# (Cada andar vira uma bandeja imprimível completa com laje inteira + paredes
+#  externas/internas + escadas + portas + móveis/aparelhos, levantável com a mão!)
+# ==============================================================================
+
+
+def _converter_movel_para_manifold(
+    verts_mm: np.ndarray,
+    faces: np.ndarray,
+    espessura_min_mm: float = 0.90,
+) -> mf.Manifold | None:
+    """
+    Converte móveis, equipamentos de academia (esteiras, elípticos, Pilates),
+    cadeiras, mesas e louças sanitárias em sólidos 100% fechados e imprimíveis:
+    1) Separa cada peça em suas sub-partes conectadas (base, encosto, postes, painel);
+    2) Descarta micro-parafusos/molas invisíveis (< 1,0 mm na escala);
+    3) Engrossa hastes finas para >= 0,90 mm (bico 0,4 mm);
+    4) Simplifica sub-partes curvas muito densas (> 80 triângulos) pelo envoltório
+       convexo de cada sub-parte — preservando a silhueta fiel de cada esteira,
+       cama de Pilates ou vaso sanitário sem travar o fatiador nem o navegador!
+    """
+    try:
+        componentes = _separar_componentes_malha(verts_mm, faces)
+        if not componentes:
+            return None
+
+        # Limita a no máximo 32 sub-partes maiores por móvel (evita famílias Revit com 200 parafusos)
+        componentes.sort(key=lambda c: float(np.prod(np.maximum(c[0].max(axis=0) - c[0].min(axis=0), 0.1))), reverse=True)
+        pecas_mf: list[mf.Manifold] = []
+
+        for v, f in componentes[:32]:
+            if len(v) < 4 or len(f) < 4:
+                continue
+            ext = v.max(axis=0) - v.min(axis=0)
+            if float(ext.max()) < 1.0:
+                continue
+            v_eng = _garantir_espessura_minima_verts(v, espessura_min_mm)
+
+            sol = None
+            # Sub-partes simples (<= 80 faces) vão diretas; sub-partes super densas usam hull da sub-parte (100% fechado e leve!)
+            if len(f) <= 80:
+                sol = _malha_para_manifold_seguro(v_eng, f, espessura_min_mm=espessura_min_mm, eh_laje_horizontal=False)
+            if sol is None:
+                try:
+                    hull = trimesh.Trimesh(vertices=v_eng, faces=f, process=True).convex_hull
+                    if hull.volume > 0.2:
+                        sol_h = mf.Manifold(
+                            mf.Mesh(
+                                vert_properties=np.asarray(hull.vertices, dtype=np.float32),
+                                tri_verts=np.asarray(hull.faces, dtype=np.uint32),
+                            )
+                        )
+                        if not sol_h.is_empty() and sol_h.status() == mf.Error.NoError:
+                            sol = sol_h
+                except Exception:
+                    sol = None
+
+            if sol is not None and not sol.is_empty():
+                pecas_mf.append(sol)
+
+        if not pecas_mf:
+            return None
+        return mf.Manifold.batch_boolean(pecas_mf, mf.OpType.Add) if len(pecas_mf) > 1 else pecas_mf[0]
+    except Exception:
+        return None
+
+
+# Explicação simples da função acima:
+# Pega móveis e equipamentos complexos do Revit (esteiras, camas de Pilates,
+# cadeiras, mesas, vasos sanitários) e os transforma em miniaturas 3D limpas,
+# sólidas, leves e grossas o bastante (>= 0,90 mm) para a Bambu A1 imprimir firme!
+
+
+def gerar_pecas_maquete_com_interior(
+    modelo_real: ModeloRealExtraido,
+    escala_denominador: float | None = None,
+    altura_desejada_cm: float | None = None,
+    usar_ams_esquadrias: bool = True,
+    cfg_a1: ConfigImpressoraA1 | None = None,
+    cfg_maq: ConfigMaquete | None = None,
+) -> ProjetoMaquetePronto:
+    """
+    Orquestrador v3.0 (Modo 2 — Pavimentos Empilháveis com Interior Completo):
+    Constrói bandejas 3D empilháveis e desmontáveis com a mão:
+      - BASE-xx: Base técnica de exposição sob o térreo;
+      - PAV-01-xx (Térreo): Piso inteiro + paredes externas/internas + recepção +
+        banheiros + escada + portas/janelas;
+      - PAV-02-xx (2º Pavimento): Laje inteira do 2º andar + paredes + pele de vidro +
+        estúdio de Pilates + banheiros + escada (imprime plana a partir da laje!);
+      - PAV-03-xx (3º Pavimento): Terraço + grades + academia (esteiras/elípticos) +
+        pele de vidro + paredes (imprime plana a partir da laje!);
+      - COB-xx (Cobertura Removível): Tampa do topo que levanta com a mão!
+    Garante 0,0 mm³ de sobreposição entre todos os pavimentos e <= 228 mm por peça!
+    """
+    if cfg_a1 is None or cfg_maq is None:
+        cfg_a1, cfg_maq = obter_configuracao_padrao()
+
+    lx_m, ly_m, lz_m = modelo_real.dimensoes_m
+    if altura_desejada_cm is not None and altura_desejada_cm > 0:
+        escala_denominador = (lz_m * 100.0) / altura_desejada_cm
+    elif escala_denominador is None:
+        escala_denominador = 100.0
+
+    fator_mm = 1000.0 / escala_denominador
+    limite_peca_mm = min(cfg_a1.area_segura_x_mm, cfg_a1.area_segura_y_mm) - 12.0
+
+    pts_base_mm = [(x * fator_mm, y * fator_mm) for x, y in modelo_real.poligono_base_xy_m]
+    poly_terreo = Polygon(pts_base_mm)
+    if not poly_terreo.is_valid:
+        poly_terreo = poly_terreo.buffer(0)
+    if isinstance(poly_terreo, MultiPolygon):
+        poly_terreo = max(poly_terreo.geoms, key=lambda g: g.area)
+
+    # 1. Converte todos os elementos reais do IFC para sólidos Manifold3D
+    itens_solidos: list[tuple[str, mf.Manifold, float, float]] = []
+    solidos_mob_visual: list[mf.Manifold] = []
+    janelas_3d_mm: list[tuple[np.ndarray, np.ndarray]] = []
+    cortes_acetato: list[CorteAcetato] = []
+
+    for elem in modelo_real.elementos:
+        verts_mm = elem.vertices_m * fator_mm
+
+        if elem.papel == "esquadria":
+            vmin_mm = verts_mm.min(axis=0)
+            vmax_mm = verts_mm.max(axis=0)
+            ext = vmax_mm - vmin_mm
+            larg_h = float(max(ext[0], ext[1]))
+            alt_v = float(ext[2])
+            if larg_h >= 2.2 and alt_v >= 2.2:
+                janelas_3d_mm.append((verts_mm.copy(), elem.faces.copy()))
+                tipo_ab = "porta" if any(k in elem.nome_ifc.upper() for k in ("PORTA", "DOOR")) else "janela"
+                cortes_acetato.append(
+                    CorteAcetato(
+                        codigo_peca="FACHADA-INT",
+                        tipo_abertura=tipo_ab,
+                        largura_vao_mm=round(larg_h, 1),
+                        altura_vao_mm=round(alt_v, 1),
+                        largura_corte_mm=round(larg_h + 4.0, 1),
+                        altura_corte_mm=round(alt_v + 4.0, 1),
+                    )
+                )
+            continue
+
+        sol = None
+        if elem.papel == "mobiliario":
+            sol = _converter_movel_para_manifold(verts_mm, elem.faces, espessura_min_mm=0.90)
+        elif elem.papel in ("moldura_porta", "moldura_janela", "moldura_esquadria"):
+            sol = _converter_esquadria_para_manifold(verts_mm, elem.faces, espessura_min_mm=0.85)
+        elif elem.papel == "grade":
+            sol = _converter_grade_para_manifold(verts_mm, elem.faces, espessura_barra_mm=1.10)
+        elif elem.papel == "escada":
+            sol = _converter_grade_para_manifold(verts_mm, elem.faces, espessura_barra_mm=1.05)
+        else:
+            eh_laje = elem.papel in ("laje_estrutural", "piso_interno", "cobertura")
+            eh_montante = any(k in elem.nome_ifc.upper() for k in ("MULLION", "MONTANTE", "PERFIL"))
+            esp_min = 1.20 if eh_montante else (1.80 if elem.papel == "parede_completa" else 1.60)
+            sol = _malha_para_manifold_seguro(verts_mm, elem.faces, espessura_min_mm=esp_min, eh_laje_horizontal=eh_laje)
+
+        if sol is None or sol.is_empty():
+            continue
+
+        b = sol.bounding_box()
+        itens_solidos.append((elem.papel, sol, float(b[2]), float(b[5])))
+        if elem.papel in ("mobiliario", "escada"):
+            solidos_mob_visual.append(sol)
+
+    # 2. Constrói a BASE TÉCNICA DE EXPOSIÇÃO sob Z = -0,10 mm (garantindo folga física sob o PAV-01!)
+    poly_base = poly_terreo.buffer(10.0, join_style=2)
+    if isinstance(poly_base, MultiPolygon):
+        poly_base = max(poly_base.geoms, key=lambda g: g.area)
+
+    alt_base = cfg_maq.altura_base_tecnica_mm
+    esp_tampo = 3.2
+    solido_base = poligono_shapely_para_manifold(poly_base, -alt_base - 0.12, alt_base)
+    cavidade_2d = poly_base.buffer(-6.0, join_style=2)
+    if not cavidade_2d.is_empty:
+        solido_base = solido_base - poligono_shapely_para_manifold(
+            cavidade_2d, -alt_base - 0.62, (alt_base - esp_tampo) + 0.5
+        )
+
+    # 3. Prepara helper para dividir e registrar peças dentro do limite seguro da Bambu Lab A1
+    todas_pecas: list[PecaPronta] = []
+    montagem_3d_real: dict[str, mf.Manifold] = {}
+
+    def adicionar_pecas_divididas(
+        solido_completo: mf.Manifold,
+        prefixo: str,
+        categoria: str,
+        descricao: str,
+        usar_dovetail: bool = True,
+    ) -> None:
+        if solido_completo.is_empty():
+            return
+        partes = dividir_solido_para_mesa_a1(
+            solido_completo,
+            limite_mm=limite_peca_mm,
+            folga_mm=cfg_maq.folga_encaixe_mm,
+            usar_dovetail=usar_dovetail,
+        )
+        for idx, parte in enumerate(partes):
+            suf = f"-{chr(65 + idx)}" if len(partes) > 1 else ""
+            cod = f"{prefixo}{suf}"
+            b_orig = parte.bounding_box()
+            origem_montada = [round(float(b_orig[0]), 2), round(float(b_orig[1]), 2), round(float(b_orig[2]), 2)]
+            parte_norm, _ = normalizar_peca_na_origem(parte)
+            b = parte_norm.bounding_box()
+            dims = (round(float(b[3] - b[0]), 2), round(float(b[4] - b[1]), 2), round(float(b[5] - b[2]), 2))
+            if max(dims[0], dims[1]) < 4.0 or parte_norm.volume() < 20.0:
+                continue
+            todas_pecas.append(
+                PecaPronta(
+                    codigo=cod,
+                    categoria=categoria,
+                    descricao=descricao,
+                    solido_base=parte_norm,
+                    dimensoes_mm=dims,
+                    volume_cm3=round(float(parte_norm.volume()) / 1000.0, 2),
+                    pos_montagem_info={"origem_montada_mm": origem_montada},
+                )
+            )
+
+    # 4. Monta CADA PAVIMENTO EMPILHÁVEL (PAV-01, PAV-02, PAV-03... + COB) com corte exato em Z e folga de 0,12 mm!
+    niveis = modelo_real.niveis_pavimentos_m or [("Pavimento 1", 0.0, lz_m + 0.05)]
+    max_xy = max(lx_m, ly_m) * fator_mm + 80.0
+    folga_z = 0.12
+
+    for idx_n, (nome_n, z0_m, z1_m) in enumerate(niveis):
+        eh_cob = nome_n.upper().startswith("COBERTURA")
+        z0_mm = float(z0_m * fator_mm)
+        z1_mm = float(z1_m * fator_mm)
+        eh_ultimo = (idx_n == len(niveis) - 1)
+        z_teto_corte = (z1_mm + 5.0) if eh_ultimo else (z1_mm - folga_z)
+        alt_faixa = max(1.0, z_teto_corte - z0_mm)
+
+        caixa_faixa = mf.Manifold.cube([max_xy * 2.0, max_xy * 2.0, alt_faixa], center=False).translate(
+            [-max_xy * 0.5, -max_xy * 0.5, z0_mm]
+        )
+
+        sols_faixa: list[mf.Manifold] = []
+
+        # No Térreo (Pavimento 1), inclui placa de piso contínua de 2,2 mm para todos os móveis/paredes ficarem presos na bandeja!
+        if idx_n == 0 and not eh_cob:
+            piso_terreo = poligono_shapely_para_manifold(poly_terreo, z0_mm, 2.2)
+            if not piso_terreo.is_empty():
+                sols_faixa.append(piso_terreo)
+
+        for _, sol_it, sz0, sz1 in itens_solidos:
+            if sz1 <= z0_mm + 0.05 or sz0 >= z_teto_corte - 0.05:
+                continue
+            sols_faixa.append(sol_it)
+
+        if not sols_faixa:
+            continue
+
+        uniao_bruta = mf.Manifold.batch_boolean(sols_faixa, mf.OpType.Add) if len(sols_faixa) > 1 else sols_faixa[0]
+        bandeja = uniao_bruta ^ caixa_faixa
+        if bandeja.is_empty() or bandeja.volume() < 30.0:
+            continue
+
+        if eh_cob:
+            chave_m = "cobertura"
+            prefixo = "COB"
+            cat = "cobertura"
+            desc = "Cobertura removível do topo (levanta com a mão para ver o último pavimento!)"
+        else:
+            num_pav = idx_n + 1
+            chave_m = f"pavimento_{num_pav}"
+            prefixo = f"PAV-{num_pav:02d}"
+            cat = f"pavimento_{min(num_pav, 4)}"
+            desc = (
+                f"{nome_n} completo empilhável (laje inteira + paredes externas/internas + "
+                f"escadas + portas + móveis/aparelhos fundidos na bandeja — zero sobreposição)"
+            )
+
+        montagem_3d_real[chave_m] = bandeja
+        adicionar_pecas_divididas(bandeja, prefixo, cat, desc, usar_dovetail=True)
+
+    # Salva referência visual do mobiliário/escadas apenas para destacar nos renders 2D estáticos
+    if solidos_mob_visual:
+        montagem_3d_real["_mobiliario_destaque"] = (
+            mf.Manifold.batch_boolean(solidos_mob_visual, mf.OpType.Add)
+            if len(solidos_mob_visual) > 1
+            else solidos_mob_visual[0]
+        )
+
+    # 5. Registra a BASE TÉCNICA DE EXPOSIÇÃO
+    montagem_3d_real["base"] = solido_base
+    adicionar_pecas_divididas(
+        solido_base,
+        "BASE",
+        "base",
+        "Base técnica oca de exposição (suporta todos os pavimentos empilháveis)",
+        usar_dovetail=True,
+    )
+
+    dim_cm = (
+        round((lx_m * fator_mm) / 10.0, 1),
+        round((ly_m * fator_mm) / 10.0, 1),
+        round((lz_m * fator_mm) / 10.0, 1),
+    )
+
+    return ProjetoMaquetePronto(
+        nome_projeto=f"{Path(modelo_real.arquivo_origem).stem}_com_interior",
+        escala_denominador=round(escala_denominador, 2),
+        usar_ams_esquadrias=usar_ams_esquadrias,
+        dimensoes_maquete_cm=dim_cm,
+        pecas=todas_pecas,
+        cortes_acetato=cortes_acetato,
+        montagem_3d_real=montagem_3d_real,
+        janelas_3d_mm=janelas_3d_mm,
+        com_interior=True,
+    )
+
+
+# Explicação simples da função acima:
+# É o engenheiro v3.0 do Modo 2 (com interior completo): fatia o prédio inteiro em
+# bandejas empilháveis por andar (PAV-01, PAV-02, PAV-03 e COB), onde cada andar já
+# sai com piso inteiro, paredes internas/externas, escadas, portas e móveis fundidos,
+# sem encostar um andar no outro (0,0 mm³ de colisão) e cabendo na mesa da Bambu A1!

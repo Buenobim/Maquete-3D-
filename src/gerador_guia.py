@@ -202,13 +202,14 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
         varying vec3 vNrm;
         uniform vec3 uColor;
         uniform float uEmissive;
+        uniform float uAlpha;
         void main() {{
           vec3 n = normalize(vNrm);
           vec3 l1 = normalize(vec3(0.45, -0.60, 0.72));
           vec3 l2 = normalize(vec3(-0.55, 0.45, 0.50));
           float diff = 0.44 + 0.44 * abs(dot(n, l1)) + 0.14 * abs(dot(n, l2));
           float lit = mix(clamp(diff, 0.32, 1.0), 1.0, uEmissive);
-          gl_FragColor = vec4(uColor * lit, 1.0);
+          gl_FragColor = vec4(uColor * lit, uAlpha);
         }}
       `;
 
@@ -230,6 +231,7 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
       const locOff = gl.getUniformLocation(prog, 'uOffset');
       const locCol = gl.getUniformLocation(prog, 'uColor');
       const locEmi = gl.getUniformLocation(prog, 'uEmissive');
+      const locAlp = gl.getUniformLocation(prog, 'uAlpha');
 
       function b64ParaF32(b64) {{
         const bin = atob(b64);
@@ -355,8 +357,9 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
 
         for (const bp of buffersPecas) {{
           if (!bp.visivel) continue;
-          // Oculta vidros-LED quando estiver explodido (>15%) para mostrar os vãos abertos limpos!
-          if (bp.categoria === 'vidro' && explodeFator > 0.15) continue;
+          // No modo com interior, oculta vidros quando explodido (>8%) e usa vidro translúcido montado para enxergar dentro!
+          const ehVidroInt = (bp.categoria === 'vidro' && DADOS_3D.com_interior);
+          if (bp.categoria === 'vidro' && explodeFator > (DADOS_3D.com_interior ? 0.08 : 0.15)) continue;
 
           gl.bindBuffer(gl.ARRAY_BUFFER, bp.bufP);
           gl.vertexAttribPointer(locPos, 3, gl.FLOAT, false, 0, 0);
@@ -367,7 +370,12 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
 
           let cor = bp.corCat;
           let emi = 0.0;
-          if (bp.categoria === 'vidro') {{
+          let alpha = 1.0;
+          if (ehVidroInt) {{
+            cor = modoNoite ? [1.0, 0.85, 0.34] : [0.55, 0.82, 0.96];
+            emi = modoNoite ? 0.65 : 0.35;
+            alpha = 0.24;
+          }} else if (bp.categoria === 'vidro') {{
             cor = modoNoite ? [1.0, 0.85, 0.34] : [0.18, 0.22, 0.29];
             emi = modoNoite ? 0.95 : 0.15;
           }} else if (bp.categoria === 'claraboia' && modoNoite) {{
@@ -382,10 +390,22 @@ def _montar_bloco_visualizador_webgl(dados_webgl: dict | None) -> tuple[str, str
             else if (bp.categoria === 'piso') cor = [0.80, 0.83, 0.87];
             else cor = [0.97, 0.97, 0.96];
           }}
+
+          if (alpha < 0.99) {{
+            gl.enable(gl.BLEND);
+            gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+            gl.depthMask(false);
+          }} else {{
+            gl.disable(gl.BLEND);
+            gl.depthMask(true);
+          }}
           gl.uniform3f(locCol, cor[0], cor[1], cor[2]);
           gl.uniform1f(locEmi, emi);
+          gl.uniform1f(locAlp, alpha);
           gl.drawArrays(gl.TRIANGLES, 0, bp.numVerts);
         }}
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
       }}
 
       // Interação Mouse + Touch (girar 360° e zoom)

@@ -44,6 +44,10 @@ from src.montador_bambu import MesaBambu, manifold_para_trimesh
 
 CORES_CATEGORIA = {
     "fachada": ("#e2e8f0", "#1e3a8a", "Casca Externa / Fachada"),
+    "pavimento_1": ("#fef3c7", "#92400e", "Pavimento 1 (Térreo + Interior)"),
+    "pavimento_2": ("#dbeafe", "#1d4ed8", "Pavimento 2 (2º Andar + Interior)"),
+    "pavimento_3": ("#dcfce7", "#15803d", "Pavimento 3 (3º Andar + Interior)"),
+    "pavimento_4": ("#fce7f3", "#9d174d", "Pavimento Superior + Interior"),
     "piso": ("#94a3b8", "#334155", "Laje de Piso Intermediário"),
     "esquadria": ("#d6b38c", "#78350f", "Portas e Esquadrias 3D"),
     "marquise": ("#bae6fd", "#0369a1", "Marquise Saliente (s/ suporte)"),
@@ -730,23 +734,36 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     Branco Arquitetônico (MODO DIA) e com LED Quente (MODO NOITE).
     """
     mont = projeto.montagem_3d_real
+    eh_interior = bool(getattr(projeto, "com_interior", False))
     malhas_prontas: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    for chave in ("base", "casca", "pisos", "esquadrias", "marquises", "cobertura", "claraboias", "grades"):
+    chaves_render = [
+        "base", "casca", "pavimento_1", "pavimento_2", "pavimento_3", "pavimento_4",
+        "pisos", "esquadrias", "marquises", "cobertura", "claraboias", "grades",
+    ]
+    for chave in chaves_render:
         sol = mont.get(chave)
         if sol is not None and not sol.is_empty():
             m = manifold_para_trimesh(sol)
             malhas_prontas[chave] = (np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces, dtype=np.int32))
 
-    jan_v, jan_f = _caixas_janelas_para_malha(getattr(projeto, "janelas_3d_mm", []))
+    jan_v, jan_f = ([], []) if eh_interior else _caixas_janelas_para_malha(getattr(projeto, "janelas_3d_mm", []))
 
     fig, (ax_dia, ax_noite) = plt.subplots(1, 2, figsize=(17, 6.8), dpi=170)
     fig.patch.set_facecolor("#0b1120")
 
-    # MODO DIA — Branco Arquitetônico de Estúdio + Pisos, Portas, Esquadrias & Grades
+    # MODO DIA — Branco Arquitetônico de Estúdio (no Modo 2 com interior: janelas abertas mostrando os ambientes!)
     ax_dia.set_facecolor("#e8eef5")
     itens_dia = []
     if "base" in malhas_prontas:
         itens_dia.append((*malhas_prontas["base"], (0.86, 0.88, 0.91), 0.0))
+    for pav_k, rgb_p in (
+        ("pavimento_1", (0.97, 0.95, 0.91)),
+        ("pavimento_2", (0.94, 0.96, 0.98)),
+        ("pavimento_3", (0.93, 0.97, 0.95)),
+        ("pavimento_4", (0.96, 0.94, 0.97)),
+    ):
+        if pav_k in malhas_prontas:
+            itens_dia.append((*malhas_prontas[pav_k], rgb_p, 0.0))
     if "casca" in malhas_prontas:
         itens_dia.append((*malhas_prontas["casca"], (0.97, 0.97, 0.96), 0.0))
     if "pisos" in malhas_prontas:
@@ -772,39 +789,55 @@ def gerar_render_3d_real_sombreado(projeto, caminho_png: Path) -> Path:
     ax_dia.set_aspect("equal")
     ax_dia.set_xticks([])
     ax_dia.set_yticks([])
-    ax_dia.set_title("MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Portas, Esquadrias & Grades)",
-                     fontsize=10.0, fontweight="bold", color="#f8fafc", pad=10)
+    tit_dia = (
+        "MAQUETE COMPLETA MONTADA — Com Interior Visível Pelas Fachadas"
+        if eh_interior
+        else "MODO DIA — Malha 3D Real (PLA Branco Arquitetônico + Portas, Esquadrias & Grades)"
+    )
+    ax_dia.set_title(tit_dia, fontsize=10.0, fontweight="bold", color="#f8fafc", pad=10)
 
-    # MODO NOITE — Maquete Real com Iluminação Interna em LED Quente (3000K)
-    ax_noite.set_facecolor("#090f1d")
-    itens_noite = []
-    if "base" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["base"], (0.24, 0.27, 0.34), 0.0))
-    if "casca" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["casca"], (0.34, 0.37, 0.44), 0.0))
-    if "pisos" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["pisos"], (0.22, 0.25, 0.32), 0.0))
-    if "esquadrias" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["esquadrias"], (0.28, 0.24, 0.22), 0.02))
-    if "marquises" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["marquises"], (0.42, 0.44, 0.50), 0.0))
-    if "cobertura" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["cobertura"], (0.27, 0.30, 0.37), 0.0))
-    if "grades" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["grades"], (0.45, 0.49, 0.56), 0.05))
-    if "claraboias" in malhas_prontas:
-        itens_noite.append((*malhas_prontas["claraboias"], (1.0, 0.85, 0.38), 0.88))
-    if len(jan_v) > 0:
-        itens_noite.append((jan_v, jan_f, (1.0, 0.84, 0.32), 0.92))
+    # SEGUNDO PAINEL: No Modo 1 = MODO NOITE LED; No Modo 2 com interior = CORTE ISOMÉTRICO SEM COBERTURA!
+    if eh_interior:
+        ax_noite.set_facecolor("#eef2f6")
+        itens_corte = [it for it in itens_dia if not ("cobertura" in malhas_prontas and it[0] is malhas_prontas["cobertura"][0])]
+        u0c, u1c, v0c, v1c = _desenhar_malhas_sombreadas(ax_noite, itens_corte, azim_graus=-48.0, elev_graus=42.0)
+        ax_noite.set_xlim(u0c - (u1c - u0c) * 0.06, u1c + (u1c - u0c) * 0.06)
+        ax_noite.set_ylim(v0c - (v1c - v0c) * 0.10, v1c + (v1c - v0c) * 0.10)
+        ax_noite.set_aspect("equal")
+        ax_noite.set_xticks([])
+        ax_noite.set_yticks([])
+        ax_noite.set_title("VISTA INTERNA SEM COBERTURA — Ambientes, Escadas, Paredes e Equipamentos",
+                           fontsize=10.0, fontweight="bold", color="#f8fafc", pad=10)
+    else:
+        ax_noite.set_facecolor("#090f1d")
+        itens_noite = []
+        if "base" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["base"], (0.24, 0.27, 0.34), 0.0))
+        if "casca" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["casca"], (0.34, 0.37, 0.44), 0.0))
+        if "pisos" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["pisos"], (0.22, 0.25, 0.32), 0.0))
+        if "esquadrias" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["esquadrias"], (0.28, 0.24, 0.22), 0.02))
+        if "marquises" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["marquises"], (0.42, 0.44, 0.50), 0.0))
+        if "cobertura" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["cobertura"], (0.27, 0.30, 0.37), 0.0))
+        if "grades" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["grades"], (0.45, 0.49, 0.56), 0.05))
+        if "claraboias" in malhas_prontas:
+            itens_noite.append((*malhas_prontas["claraboias"], (1.0, 0.85, 0.38), 0.88))
+        if len(jan_v) > 0:
+            itens_noite.append((jan_v, jan_f, (1.0, 0.84, 0.32), 0.92))
 
-    _desenhar_malhas_sombreadas(ax_noite, itens_noite, azim_graus=-52.0, elev_graus=25.0)
-    ax_noite.set_xlim(u0 - pad_u, u1 + pad_u)
-    ax_noite.set_ylim(v0 - pad_v, v1 + pad_v)
-    ax_noite.set_aspect("equal")
-    ax_noite.set_xticks([])
-    ax_noite.set_yticks([])
-    ax_noite.set_title("MODO NOITE — Malha 3D Real com LED Quente nas Janelas e Claraboias",
-                       fontsize=10.2, fontweight="bold", color="#f8fafc", pad=10)
+        _desenhar_malhas_sombreadas(ax_noite, itens_noite, azim_graus=-52.0, elev_graus=25.0)
+        ax_noite.set_xlim(u0 - pad_u, u1 + pad_u)
+        ax_noite.set_ylim(v0 - pad_v, v1 + pad_v)
+        ax_noite.set_aspect("equal")
+        ax_noite.set_xticks([])
+        ax_noite.set_yticks([])
+        ax_noite.set_title("MODO NOITE — Malha 3D Real com LED Quente nas Janelas e Claraboias",
+                           fontsize=10.2, fontweight="bold", color="#f8fafc", pad=10)
 
     lx, ly, lz = projeto.dimensoes_maquete_cm
     fig.suptitle(
@@ -951,27 +984,37 @@ def calcular_explosao_todas_pecas(projeto) -> list[dict]:
     ext_geral = np.maximum(max_all - min_all, 10.0)
     alt_ref = max(float(ext_geral[2]), 65.0)
 
+    eh_interior = bool(getattr(projeto, "com_interior", False))
+
     # Deslocamento vertical (Z) organizado por família + espalhamento radial (X, Y) nos cortes!
     dz_por_cat = {
-        "base": -alt_ref * 0.72,
+        "base": -alt_ref * (0.55 if eh_interior else 0.72),
         "fachada": 0.0,
+        "pavimento_1": 0.0,
+        "pavimento_2": alt_ref * 0.78,
+        "pavimento_3": alt_ref * 1.56,
+        "pavimento_4": alt_ref * 2.34,
         "esquadria": -alt_ref * 0.12,
         "piso": alt_ref * 0.38,
         "led": alt_ref * 0.55,
         "marquise": alt_ref * 0.85,
-        "cobertura": alt_ref * 1.25,
+        "cobertura": alt_ref * (2.35 if eh_interior else 1.25),
         "grade": alt_ref * 1.75,
         "claraboia": alt_ref * 2.10,
         "anel": alt_ref * 0.35,
     }
     fator_xy_por_cat = {
-        "base": 0.38,
+        "base": 0.25 if eh_interior else 0.38,
         "fachada": 0.42,
+        "pavimento_1": 0.20,
+        "pavimento_2": 0.20,
+        "pavimento_3": 0.20,
+        "pavimento_4": 0.20,
         "esquadria": 0.65,
         "piso": 0.36,
         "led": 0.0,
         "marquise": 0.55,
-        "cobertura": 0.36,
+        "cobertura": 0.20 if eh_interior else 0.36,
         "grade": 0.36,
         "claraboia": 0.35,
         "anel": 0.35,
@@ -1042,6 +1085,10 @@ def exportar_3d_montado_e_explodido(projeto, pasta_saida: Path) -> dict:
 
     rgb_cat = {
         "fachada": [0.94, 0.95, 0.97],
+        "pavimento_1": [0.96, 0.92, 0.84],
+        "pavimento_2": [0.86, 0.92, 0.98],
+        "pavimento_3": [0.85, 0.95, 0.89],
+        "pavimento_4": [0.96, 0.88, 0.93],
         "piso": [0.58, 0.63, 0.70],
         "esquadria": [0.52, 0.38, 0.28],
         "marquise": [0.56, 0.84, 0.98],
@@ -1125,6 +1172,7 @@ def exportar_3d_montado_e_explodido(projeto, pasta_saida: Path) -> dict:
         "stl_explodido": arq_explodido,
         "dados_webgl": {
             "raio": round(max(raio_cena, 50.0), 2),
+            "com_interior": bool(getattr(projeto, "com_interior", False)),
             "pecas": pecas_webgl,
         },
     }
@@ -1147,6 +1195,10 @@ def gerar_vista_explodida_total_png(projeto, caminho_png: Path) -> Path:
 
     rgb_cat = {
         "fachada": (0.91, 0.94, 0.98),
+        "pavimento_1": (0.96, 0.92, 0.84),
+        "pavimento_2": (0.86, 0.92, 0.98),
+        "pavimento_3": (0.85, 0.95, 0.89),
+        "pavimento_4": (0.96, 0.88, 0.93),
         "piso": (0.58, 0.63, 0.70),
         "esquadria": (0.55, 0.40, 0.30),
         "marquise": (0.56, 0.84, 0.98),
@@ -1243,9 +1295,14 @@ def gerar_auditoria_4_vistas(projeto, caminho_png: Path, volume_sobreposicao_mm3
     que nenhum pilar atravessa o telhado e que nada ficou faltando atrás!
     """
     mont = projeto.montagem_3d_real
+    eh_interior = bool(getattr(projeto, "com_interior", False))
     itens_base = []
     mapa_cores = [
         ("base", (0.94, 0.83, 0.48), 0.0),
+        ("pavimento_1", (0.96, 0.92, 0.84), 0.0),
+        ("pavimento_2", (0.86, 0.92, 0.98), 0.0),
+        ("pavimento_3", (0.85, 0.95, 0.89), 0.0),
+        ("pavimento_4", (0.96, 0.88, 0.93), 0.0),
         ("casca", (0.92, 0.94, 0.96), 0.0),
         ("pisos", (0.56, 0.61, 0.69), 0.0),
         ("esquadrias", (0.52, 0.37, 0.27), 0.04),
@@ -1260,9 +1317,10 @@ def gerar_auditoria_4_vistas(projeto, caminho_png: Path, volume_sobreposicao_mm3
             m = manifold_para_trimesh(sol)
             itens_base.append((np.asarray(m.vertices, dtype=np.float64), np.asarray(m.faces, dtype=np.int32), rgb, emi))
 
-    jan_v, jan_f = _caixas_janelas_para_malha(getattr(projeto, "janelas_3d_mm", []))
-    if len(jan_v) > 0:
-        itens_base.append((jan_v, jan_f, (0.16, 0.20, 0.27), 0.12))
+    if not eh_interior:
+        jan_v, jan_f = _caixas_janelas_para_malha(getattr(projeto, "janelas_3d_mm", []))
+        if len(jan_v) > 0:
+            itens_base.append((jan_v, jan_f, (0.16, 0.20, 0.27), 0.12))
 
     vistas = [
         ("FRENTE (Sul)", -90.0, 14.0),
@@ -1303,3 +1361,65 @@ def gerar_auditoria_4_vistas(projeto, caminho_png: Path, volume_sobreposicao_mm3
 # Explicação simples da função acima:
 # Tira 4 fotos técnicas do prédio montado (Frente, Trás, Esquerda e Direita) e
 # mostra no título o selo de aprovação matemática provando 0,0 mm³ de colisão!
+
+
+def gerar_prancha_andares_interiores(projeto, caminho_png: Path) -> Path | None:
+    """
+    Gera uma prancha exclusiva do Modo 2 (com interior) mostrando CADA PAVIMENTO
+    EMPILHÁVEL separadamente em perspectiva superior (48°), permitindo enxergar
+    todos os ambientes internos, paredes, escadas, banheiros, recepção, aparelhos
+    de Pilates e esteiras de academia de cada andar!
+    """
+    mont = projeto.montagem_3d_real
+    paineis = [
+        ("pavimento_1", "PAV-01 — Térreo (Recepção, Salas, Banheiros e Escada)", (0.96, 0.92, 0.84)),
+        ("pavimento_2", "PAV-02 — 2º Pavimento (Estúdio de Pilates, Salas e Escada)", (0.88, 0.93, 0.98)),
+        ("pavimento_3", "PAV-03 — 3º Pavimento (Academia c/ Esteiras, Terraço e Grades)", (0.87, 0.96, 0.90)),
+        ("pavimento_4", "PAV-04 — Pavimento Superior Completo", (0.96, 0.89, 0.93)),
+        ("cobertura", "COB — Tampa de Cobertura Removível", (0.86, 0.78, 0.97)),
+    ]
+    ativos = [(k, tit, rgb) for k, tit, rgb in paineis if k in mont and not mont[k].is_empty()]
+    if not ativos:
+        return None
+
+    colunas = 2 if len(ativos) >= 2 else 1
+    linhas = int(math.ceil(len(ativos) / colunas))
+    fig, eixos = plt.subplots(linhas, colunas, figsize=(8.2 * colunas, 6.2 * linhas), dpi=160)
+    fig.patch.set_facecolor("#ffffff")
+    eixos_flat = [eixos] if len(ativos) == 1 else list(eixos.flat)
+
+    for ax, (chave, titulo, rgb) in zip(eixos_flat, ativos):
+        ax.set_facecolor("#f1f5f9")
+        m = manifold_para_trimesh(mont[chave])
+        v = np.asarray(m.vertices, dtype=np.float64)
+        f = np.asarray(m.faces, dtype=np.int32)
+        u0, u1, v0, v1 = _desenhar_malhas_sombreadas(ax, [(v, f, rgb, 0.0)], azim_graus=-52.0, elev_graus=48.0)
+        pad_u = max((u1 - u0) * 0.08, 5.0)
+        pad_v = max((v1 - v0) * 0.12, 5.0)
+        ax.set_xlim(u0 - pad_u, u1 + pad_u)
+        ax.set_ylim(v0 - pad_v, v1 + pad_v)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(titulo, fontsize=10.5, fontweight="bold", color="#0f172a", pad=6)
+
+    for j in range(len(ativos), len(eixos_flat)):
+        eixos_flat[j].axis("off")
+
+    fig.suptitle(
+        "Raio-X de Cada Pavimento Empilhável — Interior Real Extraído do IFC",
+        fontsize=14.0,
+        fontweight="bold",
+        color="#0f172a",
+        y=0.985,
+    )
+    plt.tight_layout(rect=[0.01, 0.01, 0.99, 0.955])
+    plt.savefig(caminho_png, facecolor="#ffffff")
+    plt.close(fig)
+    return caminho_png
+
+
+# Explicação simples da função acima:
+# Desenha cada andar do prédio isolado visto de cima (em ângulo de 48°), como se
+# você tivesse tirado os andares de cima com a mão — mostrando todos os ambientes,
+# escadas, banheiros, camas de Pilates e esteiras de academia com clareza total!

@@ -25,14 +25,23 @@ import json
 from pathlib import Path
 
 from src.config import PASTA_SAIDA, obter_configuracao_padrao
-from src.engenharia_maquete import gerar_pecas_maquete, gerar_pecas_maquete_3d_real
-from src.extrator_envoltoria import extrair_envoltoria_ifc, extrair_modelo_3d_real
+from src.engenharia_maquete import (
+    gerar_pecas_maquete,
+    gerar_pecas_maquete_3d_real,
+    gerar_pecas_maquete_com_interior,
+)
+from src.extrator_envoltoria import (
+    extrair_envoltoria_ifc,
+    extrair_modelo_3d_completo_com_interior,
+    extrair_modelo_3d_real,
+)
 from src.gerador_guia import gerar_apresentacao_comercial_html, gerar_guia_montagem
 from src.montador_bambu import exportar_projeto_bambu
 from src.visualizador import (
     exportar_3d_montado_e_explodido,
     gerar_auditoria_4_vistas,
     gerar_catalogo_todas_pecas,
+    gerar_prancha_andares_interiores,
     gerar_preview_3d_montada,
     gerar_preview_mesas_a1,
     gerar_render_3d_real_sombreado,
@@ -49,8 +58,9 @@ def executar_pipeline_completo(
     usar_ams_esquadrias: bool = True,
     folga_encaixe_mm: float | None = None,
     modo_3d_real: bool = True,
+    com_interior: bool = False,
 ) -> dict:
-    """Executa o fluxo completo IFC -> Maquete pronta para Bambu Lab A1 (v2.0 3D Real por padrão)."""
+    """Executa o fluxo completo IFC -> Maquete pronta para Bambu Lab A1 (Modo 1 Oca LED ou Modo 2 Com Interior)."""
     caminho_ifc = Path(caminho_ifc)
     if pasta_saida is None:
         pasta_saida = PASTA_SAIDA / caminho_ifc.stem
@@ -63,8 +73,19 @@ def executar_pipeline_completo(
     # Sempre gera o comparativo visual de limpeza da envoltória (Antes vs. Depois)
     envoltoria, preview_env = extrair_envoltoria_ifc(caminho_ifc, pasta_saida)
 
-    if modo_3d_real:
-        # Motor v2.0: preserva 100% da geometria 3D real externa (marquises, platibandas, claraboias, barrilete)
+    if com_interior:
+        # Motor v3.0 (Modo 2): Pavimentos Empilháveis com Interior Completo (paredes internas, escadas, portas e móveis!)
+        modelo_real = extrair_modelo_3d_completo_com_interior(caminho_ifc, pasta_saida)
+        projeto = gerar_pecas_maquete_com_interior(
+            modelo_real=modelo_real,
+            escala_denominador=escala_denominador,
+            altura_desejada_cm=altura_desejada_cm,
+            usar_ams_esquadrias=usar_ams_esquadrias,
+            cfg_a1=cfg_a1,
+            cfg_maq=cfg_maq,
+        )
+    elif modo_3d_real:
+        # Motor v2.4 (Modo 1): preserva 100% da geometria 3D real externa (casca oca p/ LED + portas, janelas, pisos e grades)
         modelo_real = extrair_modelo_3d_real(caminho_ifc, pasta_saida)
         projeto = gerar_pecas_maquete_3d_real(
             modelo_real=modelo_real,
@@ -91,7 +112,8 @@ def executar_pipeline_completo(
     preview_mesas = gerar_preview_mesas_a1(resumo_exp["mesas"], pasta_saida / "preview_mesas_a1.png", cfg_a1)
     extras_3d = {}
     preview_4_vistas = None
-    if modo_3d_real and projeto.montagem_3d_real:
+    preview_andares = None
+    if (modo_3d_real or com_interior) and projeto.montagem_3d_real:
         preview_3d = gerar_render_3d_real_sombreado(projeto, pasta_saida / "preview_3d_montada.png")
         preview_explodida = gerar_vista_explodida_total_png(projeto, pasta_saida / "preview_vista_explodida.png")
         preview_4_vistas = gerar_auditoria_4_vistas(
@@ -99,6 +121,8 @@ def executar_pipeline_completo(
             pasta_saida / "preview_4_vistas_auditoria.png",
             volume_sobreposicao_mm3=resumo_exp.get("volume_sobreposicao_mm3", 0.0),
         )
+        if com_interior:
+            preview_andares = gerar_prancha_andares_interiores(projeto, pasta_saida / "preview_andares_interiores.png")
         extras_3d = exportar_3d_montado_e_explodido(projeto, pasta_saida)
     else:
         preview_3d = gerar_preview_3d_montada(envoltoria, projeto.escala_denominador, pasta_saida / "preview_3d_montada.png")
@@ -115,7 +139,7 @@ def executar_pipeline_completo(
             "preview_3d_montada": preview_3d,
             "preview_vista_explodida": preview_explodida,
             "preview_catalogo_pecas": preview_catalogo,
-            "preview_envoltoria": preview_env,
+            "preview_envoltoria": preview_andares if preview_andares else preview_env,
             "preview_mesas_a1": preview_mesas,
         },
         caminho_html=pasta_saida / "APRESENTACAO_CLIENTE.html",
@@ -124,6 +148,7 @@ def executar_pipeline_completo(
 
     resumo_final = {
         "projeto": projeto.nome_projeto,
+        "modo": "com_interior_empilhavel" if com_interior else "casca_oca_led",
         "escala": f"1:{projeto.escala_denominador:g}",
         "dimensoes_maquete_cm": list(projeto.dimensoes_maquete_cm),
         "usar_ams_esquadrias": projeto.usar_ams_esquadrias,
@@ -140,6 +165,7 @@ def executar_pipeline_completo(
             "stl_3d_montado": str(extras_3d["stl_montado"]) if "stl_montado" in extras_3d else None,
             "stl_3d_explodido": str(extras_3d["stl_explodido"]) if "stl_explodido" in extras_3d else None,
             "preview_4_vistas_auditoria": str(preview_4_vistas) if preview_4_vistas else None,
+            "preview_andares_interiores": str(preview_andares) if preview_andares else None,
             "preview_envoltoria": str(preview_env),
             "preview_3d_montada": str(preview_3d),
             "preview_vista_explodida": str(preview_explodida),
@@ -171,6 +197,11 @@ def main() -> None:
     parser.add_argument("--altura-cm", type=float, default=None, help="Altura final desejada em cm (ex: 80)")
     parser.add_argument("--sem-ams", action="store_true", help="Gera tudo em 1 cor só (sem sub-peças AMS)")
     parser.add_argument("--folga", type=float, default=None, help="Folga de encaixe em mm (padrão: 0.20)")
+    parser.add_argument(
+        "--com-interior",
+        action="store_true",
+        help="Modo 2 (v3.0): gera pavimentos empilháveis completos com paredes internas, escadas, portas e móveis!",
+    )
     args = parser.parse_args()
 
     resumo = executar_pipeline_completo(
@@ -180,6 +211,7 @@ def main() -> None:
         altura_desejada_cm=args.altura_cm,
         usar_ams_esquadrias=not args.sem_ams,
         folga_encaixe_mm=args.folga,
+        com_interior=args.com_interior,
     )
     print(json.dumps(resumo, indent=2, ensure_ascii=False))
 

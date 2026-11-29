@@ -815,7 +815,7 @@ class ElementoMalha3D:
 
 @dataclass
 class ModeloRealExtraido:
-    """Conjunto completo da geometria 3D real externa do prédio pronta para a Engenharia v2."""
+    """Conjunto completo da geometria 3D real do prédio pronta para a Engenharia v2/v3."""
 
     arquivo_origem: str
     origem_xyz_m: tuple[float, float, float]
@@ -825,6 +825,8 @@ class ModeloRealExtraido:
     paredes_externas_mantidas: int
     paredes_internas_descartadas: int
     elementos: list[ElementoMalha3D] = field(default_factory=list)
+    niveis_pavimentos_m: list[tuple[str, float, float]] = field(default_factory=list)
+    com_interior: bool = False
 
 
 # Explicação simples da classe acima:
@@ -1376,3 +1378,351 @@ def extrair_modelo_3d_real(caminho_ifc: Path, pasta_saida: Path | None = None) -
 # recuado!), encontra portas e janelas externas pela parede real onde estão encaixadas,
 # separa molduras/folhas de porta 3D dos vidros transparentes e mantém pisos, coberturas,
 # marquises, claraboias e grades com fidelidade total ao IFC!
+
+
+# ==============================================================================
+# EVOLUÇÃO v3.0 — MODO 2: EXTRATOR COMPLETO COM INTERIOR (PAVIMENTOS EMPILHÁVEIS)
+# (Mantém TODAS as paredes internas, pisos inteiros, escadas, rampas, portas,
+#  janelas + quadriculados, banheiros, recepção, aparelhos de Pilates e esteiras!)
+# ==============================================================================
+
+PALAVRAS_IGNORAR_INTERIOR = (
+    "GRADIL",
+    "CERCA",
+    "PORTÃO",
+    "PORTAO",
+    "NÃO APARECE",
+    "NAO APARECE",
+    "PINTURA",
+    "REBOCO",
+    "CHAPISCO",
+    "MASSA",
+    "GRAMA",
+    "BRITA",
+    "PLATAFORMA",
+    "CALÇADA",
+    "CALCADA",
+    "STREET",
+    "ROAD",
+    "PARKING",
+)
+
+
+def _eh_terreno_ou_ruido_interior(elemento) -> bool:
+    """Descarta apenas ruas, vagas de estacionamento, cercas de terreno e camadas de tinta."""
+    texto = f"{elemento.Name or ''} {getattr(elemento, 'ObjectType', '') or ''}".upper()
+    return any(p in texto for p in PALAVRAS_IGNORAR_INTERIOR)
+
+
+# Explicação simples da função acima:
+# No Modo 2 (com interior), queremos aproveitar quase TUDO do prédio — então esta
+# função só limpa rua, grama, vaga de estacionamento e tinta fina, mantendo escadas,
+# pisos internos, paredes internas, banheiros e móveis!
+
+
+def extrair_modelo_3d_completo_com_interior(caminho_ifc: Path, pasta_saida: Path | None = None) -> ModeloRealExtraido:
+    """
+    Extrator v3.0 (Modo 2 — Pavimentos Empilháveis com Interior Completo):
+    1) Lê TODAS as paredes (externas + internas), pisos inteiros, telhados,
+       fachadas-cortina (IfcMember/IfcPlate), pilares, escadas, rampas, grades,
+       janelas, portas, móveis (IfcFurnishingElement), louças (IfcFlowTerminal)
+       e equipamentos/detalhes (IfcBuildingElementProxy: esteiras, elípticos,
+       quadriculados 2x2 de janela);
+    2) Filtra tudo pelo contorno do prédio principal (removendo rua/estacionamento);
+    3) Detecta automaticamente os planos horizontais de corte de cada pavimento
+       (na face inferior de cada laje estrutural!) para montar bandejas empilháveis
+       que levantam com a mão sem nenhuma sobreposição!
+    """
+    caminho_ifc = Path(caminho_ifc)
+    if pasta_saida is None:
+        pasta_saida = PASTA_SAIDA / caminho_ifc.stem
+    pasta_saida.mkdir(parents=True, exist_ok=True)
+
+    modelo = ifcopenshell.open(str(caminho_ifc))
+    mapa_cw = _obter_mapa_curtain_wall(modelo)
+
+    # 1. Coleta TODOS os elementos arquitetônicos e de mobiliário/equipamentos internos
+    classes_arq = (
+        "IfcWall",
+        "IfcRoof",
+        "IfcSlab",
+        "IfcColumn",
+        "IfcBeam",
+        "IfcPlate",
+        "IfcWindow",
+        "IfcDoor",
+        "IfcRailing",
+        "IfcStairFlight",
+        "IfcRamp",
+    )
+    classes_mob = (
+        "IfcFurnishingElement",
+        "IfcFlowTerminal",
+        "IfcBuildingElementProxy",
+    )
+
+    vistos: set[int] = set()
+    cand_arq = []
+    for cls in classes_arq:
+        for el in modelo.by_type(cls):
+            if el.id() not in vistos and not _eh_terreno_ou_ruido_interior(el):
+                vistos.add(el.id())
+                cand_arq.append(el)
+
+    # Inclui montantes de fachada-cortina (IfcMember) sem estourar em gradis gigantes
+    membros_brutos = [mb for mb in modelo.by_type("IfcMember") if not _eh_terreno_ou_ruido_interior(mb)]
+    membros_cand = [
+        mb for mb in membros_brutos
+        if (
+            int(mb.id()) in mapa_cw
+            or any(k in (f"{mb.Name or ''} {getattr(mb, 'ObjectType', '') or ''}").upper() for k in ("MULLION", "MONTANTE", "CURTAIN", "PERFIL"))
+        )
+        and "UPA_" not in (f"{mb.Name or ''} {getattr(mb, 'ObjectType', '') or ''}").upper()
+    ]
+    if len(membros_cand) <= 2500:
+        for mb in membros_cand:
+            if mb.id() not in vistos:
+                vistos.add(mb.id())
+                cand_arq.append(mb)
+
+    cand_mob = []
+    for cls in classes_mob:
+        for el in modelo.by_type(cls):
+            if el.id() not in vistos and not _eh_terreno_ou_ruido_interior(el):
+                vistos.add(el.id())
+                cand_mob.append(el)
+
+    num_threads = max(1, min(8, os.cpu_count() or 4))
+
+    def _ler_geometrias(lista_els: list, deflexao_m: float | None = None) -> list[dict]:
+        if not lista_els:
+            return []
+        st = ifcopenshell.geom.settings()
+        st.set(st.USE_WORLD_COORDS, True)
+        if deflexao_m is not None:
+            try:
+                st.set("mesher-linear-deflection", deflexao_m)
+                st.set("mesher-angular-deflection", 0.65)
+            except Exception:
+                pass
+        it = ifcopenshell.geom.iterator(st, modelo, num_threads, include=lista_els)
+        saida_g: list[dict] = []
+        if it.initialize():
+            while True:
+                try:
+                    shape = it.get()
+                    verts = np.asarray(shape.geometry.verts, dtype=np.float64).reshape(-1, 3)
+                    faces = np.asarray(shape.geometry.faces, dtype=np.int32).reshape(-1, 3)
+                    if len(verts) >= 3 and len(faces) >= 1:
+                        el = modelo.by_id(shape.id)
+                        tipo_el = el.is_a()
+                        vmin = verts.min(axis=0)
+                        vmax = verts.max(axis=0)
+                        from shapely.geometry import MultiPoint
+                        poly_2d = MultiPoint(verts[:, :2]).convex_hull
+                        if not poly_2d.is_valid or poly_2d.area < 1e-4:
+                            poly_2d = box(vmin[0], vmin[1], vmax[0], vmax[1])
+                        opaco_mesh = None
+                        vidro_mesh = None
+                        if tipo_el in ("IfcWindow", "IfcDoor"):
+                            mats = getattr(shape.geometry, "materials", None)
+                            mids = np.asarray(getattr(shape.geometry, "material_ids", []), dtype=np.int32)
+                            opaco_mesh, vidro_mesh = _separar_faces_opacas_e_vidro(verts, faces, mats, mids)
+                        saida_g.append(
+                            {
+                                "id": int(shape.id),
+                                "tipo": tipo_el,
+                                "nome": el.ObjectType or el.Name or tipo_el,
+                                "verts": verts,
+                                "faces": faces,
+                                "vmin": vmin,
+                                "vmax": vmax,
+                                "poly_2d": poly_2d,
+                                "opaco_mesh": opaco_mesh,
+                                "vidro_mesh": vidro_mesh,
+                            }
+                        )
+                except Exception:
+                    pass
+                if not it.next():
+                    break
+        return saida_g
+
+    itens_arq = _ler_geometrias(cand_arq, deflexao_m=None)
+    # Usa deflexão de 2,5 cm em móveis/louças curvos (na escala 1:100 isso é 0,25 mm — ultra rápido e nítido!)
+    itens_mob = _ler_geometrias(cand_mob, deflexao_m=0.025)
+    itens_geo = itens_arq + itens_mob
+
+    fechamentos_geo = [i for i in itens_arq if i["tipo"] in ("IfcWall", "IfcWallStandardCase", "IfcPlate")]
+    if not fechamentos_geo:
+        raise RuntimeError("Nenhuma parede ou fachada válida encontrada no IFC.")
+
+    # 2. Encontra o contorno principal do prédio (elimina ruas, calçadas e objetos perdidos no terreno)
+    uniao_p = unary_union([p["poly_2d"].buffer(0.85, join_style=2) for p in fechamentos_geo])
+    if isinstance(uniao_p, MultiPolygon):
+        uniao_p = max(uniao_p.geoms, key=lambda g: g.area)
+    casca_bruta = Polygon(uniao_p.exterior).buffer(-0.85, join_style=2)
+    if isinstance(casca_bruta, MultiPolygon):
+        casca_bruta = max(casca_bruta.geoms, key=lambda g: g.area)
+
+    corpo_principal = remover_muros_soltos_de_divisa(casca_bruta, espessura_minima_corpo_m=4.5)
+    corpo_principal = corpo_principal.simplify(0.25, preserve_topology=True)
+    if isinstance(corpo_principal, MultiPolygon):
+        corpo_principal = max(corpo_principal.geoms, key=lambda g: g.area)
+    if not corpo_principal.exterior.is_ccw:
+        corpo_principal = Polygon(list(corpo_principal.exterior.coords)[::-1])
+
+    paredes_no_corpo = [p for p in fechamentos_geo if corpo_principal.buffer(1.2).intersects(p["poly_2d"])]
+    z_solo = float(np.percentile([p["vmin"][2] for p in paredes_no_corpo], 5))
+    z_topo_max = float(max(p["vmax"][2] for p in paredes_no_corpo))
+
+    # 3. Classifica TODOS os elementos reais dentro do edifício (externos + internos + móveis!)
+    elementos_brutos: list[tuple[str, dict]] = []
+    lajes_estruturais_z: list[float] = []
+    paredes_mantidas = 0
+
+    for item in itens_geo:
+        tipo = item["tipo"]
+        nome_up = item["nome"].upper()
+        z_min, z_max = float(item["vmin"][2]), float(item["vmax"][2])
+        poly = item["poly_2d"]
+
+        # Descarta apenas objetos fora da área do prédio principal
+        if not corpo_principal.buffer(2.8).intersects(poly):
+            continue
+
+        if tipo in ("IfcWall", "IfcWallStandardCase"):
+            if corpo_principal.buffer(0.65).contains(poly.centroid):
+                elementos_brutos.append(("parede_completa", item))
+                paredes_mantidas += 1
+
+        elif tipo in ("IfcColumn", "IfcBeam", "IfcMember"):
+            if corpo_principal.buffer(1.8).intersects(poly):
+                elementos_brutos.append(("parede_completa", item))
+
+        elif tipo in ("IfcSlab", "IfcRoof"):
+            # Ignora pisos gigantes de terreno/rua no nível zero (muito maiores que o prédio!)
+            if z_max <= z_solo + 0.15 and poly.area > corpo_principal.area * 1.15:
+                continue
+            if z_min < z_solo - 0.8:
+                continue
+            if not corpo_principal.buffer(1.2).intersects(poly):
+                continue
+
+            if "TRANSLUCIDA" in nome_up or "CLARABOIA" in nome_up:
+                elementos_brutos.append(("claraboia", item))
+            elif "LANDING" in nome_up or "PATAMAR" in nome_up or "RECEPTION" in nome_up or "WOOD" in nome_up:
+                elementos_brutos.append(("piso_interno", item))
+            else:
+                elementos_brutos.append(("laje_estrutural", item))
+                # Registra a face inferior de cada laje estrutural elevada como plano natural de empilhamento!
+                if poly.area >= 15.0 and z_min >= z_solo + 1.8:
+                    lajes_estruturais_z.append(z_min)
+
+        elif tipo in ("IfcStairFlight", "IfcRamp"):
+            elementos_brutos.append(("escada", item))
+
+        elif tipo == "IfcRailing":
+            if corpo_principal.buffer(1.5).intersects(poly):
+                elementos_brutos.append(("grade", item))
+
+        elif tipo == "IfcPlate":
+            elementos_brutos.append(("esquadria", item))
+
+        elif tipo in ("IfcWindow", "IfcDoor"):
+            opaco = item.get("opaco_mesh")
+            vidro = item.get("vidro_mesh")
+            papel_op = "moldura_porta" if tipo == "IfcDoor" else "moldura_janela"
+            if opaco is not None:
+                v_op, f_op = opaco
+                elementos_brutos.append((papel_op, {**item, "verts": v_op, "faces": f_op, "vmin": v_op.min(axis=0), "vmax": v_op.max(axis=0)}))
+            if vidro is not None:
+                v_vd, f_vd = vidro
+                elementos_brutos.append(("esquadria", {**item, "verts": v_vd, "faces": f_vd, "vmin": v_vd.min(axis=0), "vmax": v_vd.max(axis=0)}))
+
+        elif tipo in ("IfcFurnishingElement", "IfcFlowTerminal", "IfcBuildingElementProxy"):
+            # Ignora objetos planos sem altura (ex: marcações no chão)
+            if (z_max - z_min) < 0.04:
+                continue
+            if any(k in nome_up for k in ("MUNTIN", "TRIM-WINDOW")):
+                elementos_brutos.append(("moldura_janela", item))
+            else:
+                elementos_brutos.append(("mobiliario", item))
+
+    if not elementos_brutos:
+        raise RuntimeError("Nenhum elemento 3D válido encontrado no IFC no modo completo com interior.")
+
+    # 4. Zera coordenadas em (min_x, min_y, z_solo)
+    todos_v = np.vstack([it["verts"] for _, it in elementos_brutos])
+    min_x = float(todos_v[:, 0].min())
+    min_y = float(todos_v[:, 1].min())
+    max_x = float(todos_v[:, 0].max())
+    max_y = float(todos_v[:, 1].max())
+    max_z = float(todos_v[:, 2].max())
+
+    elementos_finais: list[ElementoMalha3D] = []
+    for papel, it in elementos_brutos:
+        v_rel = it["verts"].copy()
+        v_rel[:, 0] -= min_x
+        v_rel[:, 1] -= min_y
+        v_rel[:, 2] = np.maximum(0.0, v_rel[:, 2] - z_solo)
+        vmin = tuple(round(float(x), 4) for x in v_rel.min(axis=0))
+        vmax = tuple(round(float(x), 4) for x in v_rel.max(axis=0))
+        elementos_finais.append(
+            ElementoMalha3D(
+                papel=papel,
+                nome_ifc=it["nome"],
+                vertices_m=v_rel,
+                faces=it["faces"].copy(),
+                vmin_m=vmin,
+                vmax_m=vmax,
+            )
+        )
+
+    # 5. Calcula os planos horizontais reais de corte para empilhar os pavimentos (agrupando lajes vizinhas < 0,8 m)
+    alt_rel_max = max(0.5, max_z - z_solo)
+    cortes_ord = sorted(max(0.0, z - z_solo) for z in lajes_estruturais_z if (z - z_solo) >= 1.8)
+    cortes_limpos: list[float] = [0.0]
+    for c in cortes_ord:
+        if c - cortes_limpos[-1] >= 1.4:
+            cortes_limpos.append(round(c, 4))
+
+    # Se não achou lajes elevadas intermediárias, usa um único pavimento + cobertura
+    if len(cortes_limpos) == 1:
+        cortes_limpos.append(round(alt_rel_max, 4))
+    elif alt_rel_max - cortes_limpos[-1] >= 0.15:
+        cortes_limpos.append(round(alt_rel_max + 0.05, 4))
+
+    niveis_pavimentos: list[tuple[str, float, float]] = []
+    for idx_n, (za, zb) in enumerate(zip(cortes_limpos[:-1], cortes_limpos[1:])):
+        eh_ultimo = (idx_n == len(cortes_limpos) - 2)
+        if eh_ultimo and (zb - za) <= 1.25:
+            nome_n = "Cobertura"
+        else:
+            nome_n = f"Pavimento {idx_n + 1}"
+        niveis_pavimentos.append((nome_n, round(za, 4), round(zb, 4)))
+
+    poligono_base_rel = [
+        (round(float(x) - min_x, 3), round(float(y) - min_y, 3))
+        for x, y in list(corpo_principal.exterior.coords)[:-1]
+    ]
+
+    return ModeloRealExtraido(
+        arquivo_origem=caminho_ifc.name,
+        origem_xyz_m=(round(min_x, 3), round(min_y, 3), round(z_solo, 3)),
+        dimensoes_m=(round(max_x - min_x, 3), round(max_y - min_y, 3), round(alt_rel_max, 3)),
+        poligono_base_xy_m=poligono_base_rel,
+        total_elementos_lidos=len(itens_geo),
+        paredes_externas_mantidas=paredes_mantidas,
+        paredes_internas_descartadas=0,
+        elementos=elementos_finais,
+        niveis_pavimentos_m=niveis_pavimentos,
+        com_interior=True,
+    )
+
+
+# Explicação simples da função acima:
+# É o novo extrator v3.0 do Modo 2 (com interior completo): em vez de jogar o miolo
+# fora, ele traz TODAS as paredes internas, pisos inteiros, escadas, portas, janelas,
+# banheiros, recepção, aparelhos de Pilates e esteiras, e marca exatamente a altura
+# de cada laje para fatiarmos o prédio em andares empilháveis desmontáveis!

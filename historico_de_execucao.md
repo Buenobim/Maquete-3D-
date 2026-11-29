@@ -203,3 +203,22 @@ Este arquivo registra tudo o que já foi decidido e construído no projeto, pass
    * `Wellness Center Sama 1:100`: `20` peças (`CASCA-A/B`, `PISO-A/B`, `COB-01-A/B`, `COB-02`, `GRADE`, `PORTA-01..07`, `JAN-01..02`, `BASE-A/B`, `TORRE-LED-1`), `10` mesas Bambu A1, `426,7 g` PLA, `137` cortes de acetato, **0 peças inválidas**, **0 peças fora da mesa**, **`0,0 mm³` de sobreposição**.
    * `Madalosso 1:150`: `40` peças (incluindo portas e janelas 3D reais, marquises, claraboias, coberturas por nível, base e LED), `11` mesas Bambu A1, `522,9 g` PLA, `77` cortes de acetato, **0 peças inválidas**, **0 peças fora da mesa**, **`0,0 mm³` de sobreposição**.
    * **5/5 testes automatizados (`pytest`) passando.**
+
+---
+
+## 29/11/2026 — Evolução v3.0 (Aprovada pelo Usuário): Modo 2 — Maquete de Pavimentos Empilháveis com Interior Completo (`--com-interior`)
+
+### O que foi feito (com atualização aprovada do `ARQUITETURA.md` para v3.0)
+1. **Atualização oficial do `ARQUITETURA.md` (v3.0):**
+   * Documentados oficialmente os dois modos de produção do motor: **Modo 1** (Casca Oca Iluminada com LED) e **Modo 2** (`--com-interior` — Pavimentos Empilháveis com Interior Completo).
+2. **Extrator Completo com Interior (`extrair_modelo_3d_completo_com_interior` em `src/extrator_envoltoria.py`):**
+   * Extrai **100% da arquitetura interna e externa** (paredes internas, banheiros, escadas `IfcStairFlight`, patamares, rampa `IfcRamp`, corrimãos, fachadas-cortina, portas internas e externas, janelas e quadriculados `Muntin Pattern_2x2`) + **mobiliário e equipamentos reais** (`IfcFurnishingElement`, `IfcFlowTerminal`, `IfcBuildingElementProxy`: aparelhos de Pilates Cadillac/Reformer/Wunda Chair, esteiras, elípticos, recepção, mesas, cadeiras, vasos e pias).
+   * Detecta automaticamente os planos horizontais reais de empilhamento na face inferior de cada laje estrutural.
+3. **Engenharia de Bandejas Empilháveis (`_converter_movel_para_manifold` + `gerar_pecas_maquete_com_interior` em `src/engenharia_maquete.py`):**
+   * Simplifica sub-componentes curvos muito densos de móveis/louças mantendo a silhueta fiel com espessura mínima imprimível (`>= 0,90 mm`) e malha 100% fechada.
+   * Fatia o prédio em bandejas empilháveis independentes (`PAV-01`, `PAV-02`, `PAV-03`, `COB` + `BASE`) com folga vertical de `0,12 mm` entre andares (**`0,0 mm³` de sobreposição comprovado!**) e divisão automática com encaixe rabo-de-andorinha `<= 228 mm`.
+4. **Visualização 3D com Vidro Translúcido + Raio-X por Andar (`src/visualizador.py`, `src/gerador_guia.py`, `src/pipeline.py`):**
+   * Criada prancha exclusiva `preview_andares_interiores.png` mostrando cada pavimento isolado em perspectiva superior (48°).
+   * WebGL interativo agora desenha vidros translúcidos no Modo 2 para enxergar móveis e aparelhos através das fachadas montadas, e explode cada andar verticalmente ao arrastar o controle!
+5. **Validação Completa no `Wellness Center Sama` (`1:100`, `--com-interior`):**
+   * Saída salva em `saida/wellness_1_100_interior/`: `9` peças (`BASE-A/B`, `PAV-01-A/B`, `PAV-02-A/B`, `PAV-03-A/B`, `COB`), `9` mesas Bambu A1, `579,7 g` PLA, **0 peças inválidas**, **0 peças fora da mesa**, **`0,0 mm³` de sobreposição** e **5/5 testes (`pytest`) passando**.

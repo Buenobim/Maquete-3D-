@@ -1,6 +1,6 @@
 # ARQUITETURA — Maquete3D (IFC + Renders → Maquete Profissional para Bambu Lab A1)
 
-> **Status:** Versão 2.0 — Aprovada pelo usuário (Evolução para Geometria 3D Real Externa do IFC).  
+> **Status:** Versão 3.0 — Aprovada pelo usuário (Modo 1: Casca Oca com LED + Modo 2: Pavimentos Empilháveis com Interior Completo).  
 > **Repositório GitHub:** `https://github.com/Buenobim/Maquete-3D-.git`  
 > **Princípio de Construção:** Mateus 7:24-27 — Construir sobre a rocha: módulos simples, bem separados, testáveis, com malhas 3D matematicamente fechadas e zero gambiarra.
 
@@ -82,7 +82,24 @@ flowchart TD
 4. **Base Técnica Oca + Anel/Torre Central de LED:**
    * Base sob medida acompanhando o contorno real do prédio com cavidade inferior oca e canal escondido para sair o fio da fonte do LED + torre central vazada para enrolar a fita LED em 360°.
 5. **Cobertura / Topo Removível:**
-   * Lajes de cobertura reais do IFC preparadas para apoiar por cima sem cola definitiva (ou com batente interno), permitindo abrir para manutenção do LED.
+   * Lajes de cobertura reais do IFC separadas por nível (`COB-01`, `COB-02`, ...) para imprimir 100% planas sem suportes e apoiar por cima sem cola definitiva, permitindo abrir para manutenção do LED.
+6. **Hierarquia Física de Zero Sobreposição (`0,0 mm³`) + Auditoria de 4 Vistas:**
+   * Corta automaticamente pilares, paredes, portas, janelas e grades rente às lajes com folga física real (`0,10–0,12 mm`), validado por um inspetor booleano de colisões (`0,0 mm³`) e grade visual de 4 vistas (Frente, Trás, Esquerda e Direita).
+
+---
+
+## 3B. Modo 2 (v3.0 — Aprovado pelo Usuário): Maquete de Pavimentos Empilháveis com Interior Completo (`--com-interior`)
+
+Quando o objetivo é mostrar ao cliente **tudo o que existe dentro dos ambientes** (layout das salas, escadas, banheiros, recepção, aparelhos de Pilates, esteiras de academia, portas internas e externas), o sistema oferece o **Modo 2 (`--com-interior`)**, mantendo o Modo 1 intacto:
+
+* **Estrutura em Bandejas Empilháveis por Andar (`PAV-01`, `PAV-02`, `PAV-03`, ...):**
+  * Cada andar real do IFC (`IfcBuildingStorey`) vira uma **bandeja independente** composta pela sua **laje de piso inteira** (apoiada em `Z = 0` na mesa da Bambu A1, imprimindo plana sem suportes sob o piso!) + **paredes externas e internas** + **fachada-cortina** + **escadas, patamares e corrimãos** + **portas, janelas e quadriculados 2×2** + **móveis, aparelhos e louças sanitárias (`IfcFurnishingElement`, `IfcFlowTerminal`, `IfcBuildingElementProxy`)** fundidos no piso daquele pavimento!
+* **Desmontável com a Mão + Zero Sobreposição (`0,0 mm³`):**
+  * Cada andar é aparado exatamente na face inferior da laje do andar seguinte com folga real (`0,12 mm`), permitindo empilhar e levantar `COBERTURA` → `PAV-03` → `PAV-02` → `PAV-01` → `BASE` livremente sem colar.
+* **Divisão Automática `<= 240 × 240 mm`:**
+  * Se um pavimento exceder a área segura da Bambu Lab A1, é dividido automaticamente com encaixes rabo-de-andorinha (`0,20 mm`).
+* **Visualização 3D Interativa com Vidro Translúcido:**
+  * Na apresentação comercial 3D (`APRESENTACAO_CLIENTE.html`), os vidros externos ficam semitransparentes para enxergar o interior mesmo montado, e o slider **Explodir Peças** separa todos os andares no ar como uma maquete de estande de alto padrão!
 
 ---
 
